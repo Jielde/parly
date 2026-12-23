@@ -69,7 +69,9 @@ jobs:
           SHA_SHORT=$(git rev-parse --short HEAD)
           echo "sha_short=$SHA_SHORT" >> "$GITHUB_OUTPUT"
           # Monotonic per-build versionCode so each APK installs as an update.
-          echo "version_code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          # Offset by 2000: this fork's first hand-built APKs used 1000-1007,
+          # and its run numbers start again at 1.
+          echo "version_code=$(( ${{ github.run_number }} + 2000 ))" >> "$GITHUB_OUTPUT"
           echo "version_name=1.0-$SHA_SHORT" >> "$GITHUB_OUTPUT"
 
       - name: Build release APK (signed with debug keystore)
