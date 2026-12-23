@@ -16,8 +16,9 @@ import { Text, color, haptics, radius, space } from '../../ui';
 //   AppLanguageChips    every shipped language as a chip, each written in its
 //                       own script (someone who cannot read the current
 //                       language must still find theirs), plus "Automatic".
-//   AppLanguageTrigger  the small pill on the first screen that shows the
-//                       current language and opens the chips.
+//   AppLanguageTrigger  the small pill, on the first screen and beside the
+//                       settings title, that shows the current language and
+//                       opens the chips.
 
 /** Stands where a flag would for "follow the phone's language". */
 const SYSTEM_GLYPH = '🌐';
@@ -125,7 +126,7 @@ const styles = StyleSheet.create({
     columnGap: space.xs,
     marginHorizontal: -2,
   },
-  // The drawn chip is 36 tall; the box that takes the finger is 48.
+  // The drawn chip is 36 tall at the ordinary font size; the box that takes the finger is 48.
   chipHit: {
     minHeight: 48,
     justifyContent: 'center',
@@ -140,7 +141,9 @@ const styles = StyleSheet.create({
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
-    height: 36,
+    // At least 36, and taller when the font size setting asks for it.
+    minHeight: 36,
+    paddingVertical: 6,
     paddingHorizontal: space.sm,
     borderRadius: radius.pill,
     borderWidth: 1,

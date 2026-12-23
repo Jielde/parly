@@ -253,6 +253,9 @@ describe('ConversationOrchestrator (PTT)', () => {
       }),
     );
     expect(m.ttsCalls).toEqual([{ text: 'Hello world.', language: 'en' }]);
+    // person_a spoke, so the sentence is for person_b. The speech service is
+    // told: with "translation in the earphone" on, that decides the output.
+    expect(m.tts.speakChunk).toHaveBeenLastCalledWith('Hello world.', 'en', undefined, 'person_b');
     const state = useConversationStore.getState();
     expect(state.turns[0].stage).toBe('done');
     expect(state.turns[0].translatedText).toBe('Hello world.');
@@ -1122,6 +1125,10 @@ describe('ConversationOrchestrator (hands-free)', () => {
     expect(turn?.sourceLang).toBe('es');
     expect(useConversationStore.getState().hfUnroutedSpeaker).toBeNull();
     expect(m.ttsCalls).toEqual([{ text: 'Great.', language: 'en' }]);
+    // Hands-free tells the speech service who the listener is, too.
+    expect(m.tts.speakChunk).toHaveBeenLastCalledWith(
+      'Great.', 'en', expect.any(Function), 'person_b',
+    );
   });
 
   it('never takes an out-of-pair tag as a language to translate from', async () => {

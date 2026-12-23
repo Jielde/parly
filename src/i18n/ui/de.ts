@@ -38,18 +38,37 @@ export const de: UiStrings = {
 
   settings: {
     title: 'Einstellungen.',
-    subtitle: 'Ihr Mistral-Konto, die verwendeten Namen und ein paar Optionen.',
+    subtitle: 'Die Namen, der Kopfhörer und ein paar Optionen.',
+    subtitleNoEarphone: 'Die Namen und ein paar Optionen.',
     welcomeTitle: 'Willkommen.',
     welcomeSubtitle: 'Richten wir Parly in vier kurzen Schritten ein.',
     account: 'Mistral-Konto',
-    conversation: 'Gespräch',
+    names: 'Namen',
     history: 'Verlauf',
     advanced: 'Erweitert',
     advancedHint: 'Die empfohlenen Einstellungen passen für fast alle.',
+    help: 'Hilfe',
     namesPlaceholder: 'Camille, Kenta',
     namesLabel: 'Namen der Personen im Gespräch',
     namesHint:
       'Optional. Schreiben Sie die Namen der Sprechenden so, wie sie angezeigt werden sollen, durch Kommas getrennt. Namen versteht die Spracherkennung am häufigsten falsch; anhand dieser Liste werden sie korrigiert.',
+    earphone: {
+      section: 'Kopfhörer',
+      label: 'Übersetzung im Kopfhörer',
+      hint: 'Ist ein Kopfhörer verbunden, hören Sie die Übersetzung dessen, was die andere Person sagt, nur im Kopfhörer, und was Sie sagen, wird für sie über den Lautsprecher des Telefons übersetzt.',
+      detected: (name) => `Kopfhörer erkannt: ${name}.`,
+      none: 'Kein Kopfhörer verbunden. Bis dahin werden Übersetzungen wie gewohnt wiedergegeben.',
+      kinds: {
+        bluetooth: 'Bluetooth-Kopfhörer',
+        wired: 'kabelgebundener Kopfhörer',
+        usb: 'USB-Kopfhörer',
+      },
+      testSpeaker: 'Lautsprecher des Telefons testen',
+      testSpeakerHint:
+        'Der Lautsprecher des Telefons hat eine eigene Lautstärke, die sich mit den Lautstärketasten nicht mehr ändern lässt, sobald ein Kopfhörer verbunden ist: Ist der Test zu leise, trennen Sie den Kopfhörer, stellen Sie die Lautstärke höher und verbinden Sie ihn wieder.',
+      testPhrase: 'Das ist der Lautsprecher des Telefons.',
+      testFailed: 'Das Telefon konnte den Test nicht über seinen Lautsprecher wiedergeben.',
+    },
     clearHistory: 'Verlauf löschen',
     clearHistoryQuestion: 'Das gesamte Gespräch löschen?',
     clearHistoryDetail:

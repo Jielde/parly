@@ -168,11 +168,14 @@ export interface TTSLike {
   prewarm(language: string): void;
   /** Select a voice without speaking a primer — safe to do between turns. */
   presetVoice(language: string): void;
-  /** `onStart` fires when this chunk actually becomes audible. */
+  /** `onStart` fires when this chunk actually becomes audible. `listener` is
+   *  who the sentence is for: with "translation in the earphone" on, it
+   *  decides which output plays it (see RoutedTTSService). */
   speakChunk(
     text: string,
     language: string,
     onStart?: () => void,
+    listener?: PersonId,
   ): Promise<TTSSpeakOutcome>;
   stop(): void;
 }
@@ -2163,7 +2166,7 @@ export class ConversationOrchestrator {
           this.deps.tts
             .speakChunk(sentence, targetLang, () => {
               if (firstAudioAt === null) firstAudioAt = Date.now();
-            })
+            }, listenerId)
             .then((outcome) => {
               if (outcome === 'no-voice') this.noteNoVoice(targetLang, listenerId);
             })
@@ -2552,7 +2555,7 @@ export class ConversationOrchestrator {
         store.updateTurn(turnId, { stage: 'speaking' });
         this.ttsChunkPromises.push(
           this.deps.tts
-            .speakChunk(sentence, args.targetLang)
+            .speakChunk(sentence, args.targetLang, undefined, listenerId)
             .then((outcome) => {
               if (outcome === 'no-voice') this.noteNoVoice(args.targetLang, listenerId);
             })

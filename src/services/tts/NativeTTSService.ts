@@ -26,15 +26,15 @@ import type { TtsEventHandler, TtsEvents } from 'react-native-tts';
 // 0.55 → 1.2 (≈20% faster than normal), so the spoken translation finishes
 // sooner and turns feel snappier without hurting comprehensibility. 0.5→1.0
 // (normal), 0.6→1.4. Tune here if speech feels rushed or sluggish.
-const SPEECH_RATE = 0.55;
+export const SPEECH_RATE = 0.55;
 // Cap measured from this chunk's `tts-start` event. Long enough that a
 // slow-rate full sentence never trips it; short enough to recover from a
 // hung engine mid-utterance.
-const PLAYBACK_TIMEOUT_MS = 120_000;
+export const PLAYBACK_TIMEOUT_MS = 120_000;
 // Cap measured from speak() acceptance. Catches the rare case where
 // `tts-start` never fires (engine stuck, chunk dropped). Generous enough
 // to tolerate a deep queue of preceding chunks playing first.
-const ENQUEUE_TIMEOUT_MS = 300_000;
+export const ENQUEUE_TIMEOUT_MS = 300_000;
 // How long a voice stays hot after a warmup. The silent primer costs a full
 // synth+play cycle in the native engine, and prewarm() is called several
 // times per turn (turn start, first translated token) — queued in front of
@@ -45,7 +45,7 @@ const WARM_TTL_MS = 20_000;
  *  engine is asked again. Long enough that a conversation does not walk the
  *  lookup ladder on every sentence; short enough that a voice installed from
  *  the notice is in use within the same conversation. */
-const VOICE_RECHECK_MS = 60_000;
+export const VOICE_RECHECK_MS = 60_000;
 
 /** The part of a `react-native-tts` voice that choosing between them reads. */
 export interface InstalledVoice {
@@ -403,7 +403,7 @@ class NativeTTSService {
 export const nativeTTSService = new NativeTTSService();
 
 /** BCP-47 primary subtag, lowercased — "pt-BR" and "pt_br" both → "pt". */
-function baseLanguage(lang: string): string {
+export function baseLanguage(lang: string): string {
   return lang.split(/[-_]/)[0].toLowerCase();
 }
 
@@ -421,7 +421,7 @@ const TTS_LOCALES = new Map<string, string>(Object.entries({
 }));
 
 /** BCP-47 locale fallback for short language codes. */
-function toTtsLocale(lang: string): string {
+export function toTtsLocale(lang: string): string {
   if (lang.includes('-') || lang.includes('_')) return lang;
   return TTS_LOCALES.get(lang) ?? lang;
 }

@@ -2,17 +2,23 @@
 // reused across the app lifetime. The orchestrator reads the API key and the
 // translation and transcription models from settings every turn via
 // configure().
+//
+// Speech goes through RoutedTTSService, which is NativeTTSService until the
+// owner turns "translation in the earphone" on and an earphone is connected.
 
 import { ConversationOrchestrator } from './ConversationOrchestrator';
 import { audioCaptureService } from '../audio/AudioCaptureService';
 import { mistralTranslator } from '../translation/MistralTranslator';
 import { nativeTTSService } from '../tts/NativeTTSService';
+import { RoutedTTSService } from '../tts/RoutedTTSService';
+import { routedSpeechNative } from '../tts/routedSpeechNative';
 import { VoxtralRealtimeClient } from '../stt/VoxtralRealtimeClient';
 import { SileroVadService } from '../vad/SileroVadService';
 import { HANDS_FREE_ENABLED } from '../../app/featureFlags';
 import { clearOfflineNoticeOnReconnect } from './notices';
 import { useConversationStore } from '../../store/conversationStore';
 import { useNetworkStore } from '../../store/networkStore';
+import { useSettingsStore } from '../../store/settingsStore';
 
 // Silence the VAD must observe after speech before firing speech_end (ms).
 // Dead air on the front of EVERY response, so it is the single biggest
@@ -50,7 +56,11 @@ export function getOrchestrator(): ConversationOrchestrator {
       audioCapture: audioCaptureService,
       voxtral: new VoxtralRealtimeClient(),
       translator: mistralTranslator,
-      tts: nativeTTSService,
+      tts: new RoutedTTSService({
+        plain: nativeTTSService,
+        native: routedSpeechNative,
+        enabled: () => useSettingsStore.getState().earphoneTranslation,
+      }),
       vad: HANDS_FREE_ENABLED
         ? new SileroVadService({
             silenceHangoverMs: HF_SILENCE_HANGOVER_MS,

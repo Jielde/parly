@@ -12,7 +12,8 @@ class MainApplication : Application(), ReactApplication {
   override val reactHost: ReactHost by lazy {
     getDefaultReactHost(
       context = applicationContext,
-      packageList = PackageList(this).packages,
+      // The autolinked packages, plus the app's own native module.
+      packageList = PackageList(this).packages.apply { add(RoutedSpeechPackage()) },
     )
   }
 

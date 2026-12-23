@@ -41,18 +41,40 @@ export const en = {
 
   settings: {
     title: 'Settings.',
-    subtitle: 'Your Mistral account, the names you use, and a few options.',
+    subtitle: 'The names, your earphone, and a few options.',
+    // On a phone that cannot route speech, where the page has no earphone section.
+    subtitleNoEarphone: 'The names and a few options.',
     welcomeTitle: 'Welcome.',
     welcomeSubtitle: "Let's get Parly ready in four short steps.",
     account: 'Mistral account',
-    conversation: 'Conversation',
+    names: 'Names',
     history: 'History',
     advanced: 'Advanced',
     advancedHint: 'The recommended choices suit almost everyone.',
+    help: 'Help',
     namesPlaceholder: 'Camille, Kenta',
     namesLabel: 'Names of the people in the conversation',
     namesHint:
       'Optional. Write the names of the people talking, spelled the way you want to see them, separated by commas. Names are what speech recognition gets wrong most often, and this list is what it corrects towards.',
+    earphone: {
+      section: 'Earphone',
+      label: 'Translation in your earphone',
+      hint: 'With an earphone connected, what the other person says is translated into your earphone only, and what you say is translated for them through the phone speaker.',
+      detected: (name: string) => `Earphone detected: ${name}.`,
+      none: 'No earphone connected. Until one is, translations play as usual.',
+      // Said in place of a name, for an earphone that does not give one.
+      kinds: {
+        bluetooth: 'Bluetooth earphone',
+        wired: 'wired earphones',
+        usb: 'USB earphones',
+      },
+      testSpeaker: 'Test the phone speaker',
+      testSpeakerHint:
+        'The phone speaker keeps a volume of its own, which the volume buttons no longer change once an earphone is connected: if the test is too quiet, disconnect the earphone, turn the volume up and connect it again.',
+      // Spoken aloud by the test, not shown.
+      testPhrase: 'This is the phone speaker.',
+      testFailed: 'The phone could not play the test on its speaker.',
+    },
     clearHistory: 'Clear history',
     clearHistoryQuestion: 'Erase the whole conversation?',
     clearHistoryDetail: 'Both halves of the screen are emptied. This cannot be undone.',

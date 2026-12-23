@@ -53,6 +53,7 @@ describe('decodePersistedSettings', () => {
       ...V0_FILE.state,
       sttModel: DEFAULT_VOXTRAL_REALTIME_MODEL,
       appLanguage: 'system',
+      earphoneTranslation: false,
     });
   });
 
@@ -124,6 +125,16 @@ describe('decodePersistedSettings', () => {
     expect(decodePersistedSettings(V0_FILE.state).appLanguage).toBe('system');
   });
 
+  it('leaves translation in the earphone off unless the file says it was turned on', () => {
+    const stored = (earphoneTranslation: boolean | string) =>
+      decodePersistedSettings({ ...V0_FILE.state, earphoneTranslation }).earphoneTranslation;
+    expect(decodePersistedSettings(V0_FILE.state).earphoneTranslation).toBe(false);
+    expect(stored(true)).toBe(true);
+    expect(stored(false)).toBe(false);
+    expect(stored('true')).toBe(false);
+    expect(useSettingsStore.getInitialState().earphoneTranslation).toBe(false);
+  });
+
   it('answers the defaults for something that is not a settings object at all', () => {
     const defaults = decodePersistedSettings({});
     expect(decodePersistedSettings(undefined)).toEqual(defaults);
@@ -160,6 +171,7 @@ describe('settings on disk', () => {
       ...V0_FILE.state,
       sttModel: DEFAULT_VOXTRAL_REALTIME_MODEL,
       appLanguage: 'system',
+      earphoneTranslation: false,
     });
   });
 
@@ -214,5 +226,17 @@ describe('settings on disk', () => {
 
     const reread = await settingsStorageOn(d).getItem('parly-settings');
     expect(reread?.state.appLanguage).toBe('ja');
+  });
+
+  it('writes the earphone choice and reads it back', async () => {
+    const d = disk(null);
+    useSettingsStore.persist.setOptions({ storage: settingsStorageOn(d) });
+
+    useSettingsStore.getState().setEarphoneTranslation(true);
+    await Promise.resolve();
+
+    const reread = await settingsStorageOn(d).getItem('parly-settings');
+    expect(reread?.version).toBe(SETTINGS_VERSION);
+    expect(reread?.state.earphoneTranslation).toBe(true);
   });
 });

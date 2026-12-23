@@ -100,6 +100,11 @@ interface SettingsState {
   /** The language of the app's own interface (not of either speaker): one of
    *  the languages src/i18n/ui ships, or 'system' to follow the phone. */
   readonly appLanguage: AppLanguage;
+  /** "Translation in the earphone": with an earphone connected, what the
+   *  guest says is spoken in the earphone only, and what the owner says comes
+   *  out of the phone's loudspeaker. Off until the owner asks for it, and
+   *  without an earphone it changes nothing (see RoutedTTSService). */
+  readonly earphoneTranslation: boolean;
 }
 
 interface SettingsActions {
@@ -117,6 +122,7 @@ interface SettingsActions {
   setLanguagePairConfigured: (v: boolean) => void;
   setHfDiscovered: (v: boolean) => void;
   setAppLanguage: (language: AppLanguage) => void;
+  setEarphoneTranslation: (v: boolean) => void;
 }
 
 const initialState: SettingsState = {
@@ -131,6 +137,7 @@ const initialState: SettingsState = {
   languagePairConfigured: false,
   hfDiscovered: false,
   appLanguage: 'system',
+  earphoneTranslation: false,
 };
 
 /** What reaches disk: everything except the key itself, which lives in the
@@ -146,8 +153,9 @@ export type PersistedSettings = Omit<SettingsState, 'mistralApiKey'>;
  *   1 — adds `sttModel`.
  *   2 — adds `appLanguage`; the name list no longer ships pre-filled, and a
  *       stored list that is still exactly the old default is emptied.
+ *   3 — adds `earphoneTranslation`, off for every existing install.
  */
-export const SETTINGS_VERSION = 2;
+export const SETTINGS_VERSION = 3;
 
 function decodePerson(raw: JsonValue | undefined, fallback: PersonConfig): PersonConfig {
   if (!isJsonObject(raw)) return fallback;
@@ -189,6 +197,7 @@ export function decodePersistedSettings(raw: JsonValue | undefined): PersistedSe
     languagePairConfigured,
     hfDiscovered,
     appLanguage,
+    earphoneTranslation,
   } = stored;
   return {
     personA: decodePerson(stored.personA, initialState.personA),
@@ -211,6 +220,8 @@ export function decodePersistedSettings(raw: JsonValue | undefined): PersistedSe
     // from before the selector) follows the phone.
     appLanguage:
       (isString(appLanguage) ? asAppLanguage(appLanguage) : undefined) ?? initialState.appLanguage,
+    // Opt-in: only a stored `true` turns it on.
+    earphoneTranslation: earphoneTranslation === true,
   };
 }
 
@@ -305,6 +316,8 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
       setHfDiscovered: hfDiscovered => set({ hfDiscovered }),
 
       setAppLanguage: appLanguage => set({ appLanguage }),
+
+      setEarphoneTranslation: earphoneTranslation => set({ earphoneTranslation }),
     }),
     {
       name: 'parly-settings',
@@ -321,6 +334,7 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         languagePairConfigured: state.languagePairConfigured,
         hfDiscovered: state.hfDiscovered,
         appLanguage: state.appLanguage,
+        earphoneTranslation: state.earphoneTranslation,
       }),
     },
   ),

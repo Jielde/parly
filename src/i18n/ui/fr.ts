@@ -38,18 +38,37 @@ export const fr: UiStrings = {
 
   settings: {
     title: 'Réglages.',
-    subtitle: 'Votre compte Mistral, les prénoms utilisés et quelques options.',
+    subtitle: 'Les prénoms, l’écouteur et quelques options.',
+    subtitleNoEarphone: 'Les prénoms et quelques options.',
     welcomeTitle: 'Bienvenue.',
     welcomeSubtitle: 'Préparons Parly en quatre petites étapes.',
     account: 'Compte Mistral',
-    conversation: 'Conversation',
+    names: 'Prénoms',
     history: 'Historique',
     advanced: 'Avancé',
     advancedHint: 'Les choix recommandés conviennent à presque tout le monde.',
+    help: 'Aide',
     namesPlaceholder: 'Camille, Kenta',
     namesLabel: 'Prénoms des personnes de la conversation',
     namesHint:
       'Facultatif. Écrivez les prénoms des personnes qui parlent, avec l’orthographe que vous voulez voir, séparés par des virgules. Les prénoms sont ce que la reconnaissance vocale comprend le plus mal : elle se corrige d’après cette liste.',
+    earphone: {
+      section: 'Écouteur',
+      label: 'Traduction dans l’écouteur',
+      hint: 'Quand un écouteur est connecté, ce que dit l’autre personne est traduit uniquement dans votre écouteur, et ce que vous dites est traduit pour elle par le haut-parleur du téléphone.',
+      detected: (name) => `Écouteur détecté : ${name}.`,
+      none: 'Aucun écouteur connecté. En attendant, les traductions sont lues comme d’habitude.',
+      kinds: {
+        bluetooth: 'écouteur Bluetooth',
+        wired: 'écouteurs filaires',
+        usb: 'écouteurs USB',
+      },
+      testSpeaker: 'Tester le haut-parleur du téléphone',
+      testSpeakerHint:
+        'Le haut-parleur du téléphone garde son propre volume, que les boutons de volume ne règlent plus une fois l’écouteur connecté : si le test est trop faible, déconnectez l’écouteur, montez le volume, puis reconnectez-le.',
+      testPhrase: 'Ceci est le haut-parleur du téléphone.',
+      testFailed: 'Le téléphone n’a pas pu lire le test sur son haut-parleur.',
+    },
     clearHistory: 'Effacer l’historique',
     clearHistoryQuestion: 'Effacer toute la conversation ?',
     clearHistoryDetail: 'Les deux moitiés de l’écran seront vidées. C’est définitif.',
@@ -58,13 +77,13 @@ export const fr: UiStrings = {
     cancel: 'Annuler',
     translation: 'Traduction',
     translationChoices: {
-      'mistral-small-latest': 'Rapide (recommandé)',
+      'mistral-small-latest': 'Rapide (recommandée)',
       'ministral-3b-latest': 'Le plus rapide, moins précis',
       'mistral-large-latest': 'Le plus soigné, nettement plus lent',
     },
     listening: 'Écoute',
     listeningChoices: {
-      accurate: 'Soignée (recommandé)',
+      accurate: 'Soignée (recommandée)',
       fast: 'Réponses plus rapides',
     },
     listeningDetails: {

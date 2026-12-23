@@ -11,6 +11,8 @@ interface ConfirmActionProps {
   readonly confirmLabel: string;
   readonly cancelLabel: string;
   readonly onConfirm: () => void;
+  /** Called once the question is asked, so a page can scroll it into view. */
+  readonly onAsk?: () => void;
 }
 
 /**
@@ -27,11 +29,21 @@ export function ConfirmAction({
   confirmLabel,
   cancelLabel,
   onConfirm,
+  onAsk,
 }: ConfirmActionProps): React.JSX.Element {
   const [asking, setAsking] = useState(false);
 
   if (!asking) {
-    return <Button label={label} variant="danger" onPress={() => setAsking(true)} />;
+    return (
+      <Button
+        label={label}
+        variant="danger"
+        onPress={() => {
+          setAsking(true);
+          onAsk?.();
+        }}
+      />
+    );
   }
   return (
     <Surface style={styles.card} accessibilityRole="alert">

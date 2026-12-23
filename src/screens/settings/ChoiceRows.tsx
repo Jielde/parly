@@ -12,6 +12,8 @@ interface Choice<Id extends string> {
 }
 
 interface ChoiceRowsProps<Id extends string> {
+  /** What is being chosen, spoken once for the whole group. */
+  readonly groupLabel: string;
   readonly choices: ReadonlyArray<Choice<Id>>;
   readonly selectedId: Id;
   readonly onSelect: (id: Id) => void;
@@ -20,12 +22,13 @@ interface ChoiceRowsProps<Id extends string> {
 /** A pick-one list. Settings has several of them, and they should not be able
  *  to look or announce themselves differently from one another. */
 export function ChoiceRows<Id extends string>({
+  groupLabel,
   choices,
   selectedId,
   onSelect,
 }: ChoiceRowsProps<Id>): React.JSX.Element {
   return (
-    <>
+    <View accessibilityRole="radiogroup" accessibilityLabel={groupLabel}>
       {choices.map(choice => {
         const selected = choice.id === selectedId;
         return (
@@ -59,7 +62,7 @@ export function ChoiceRows<Id extends string>({
           </Pressable>
         );
       })}
-    </>
+    </View>
   );
 }
 
