@@ -1,7 +1,7 @@
 // Button — primary / secondary / danger variants.
 
 import React from 'react';
-import { Pressable, StyleSheet, View, type ViewStyle } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, View, type ViewStyle } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -16,6 +16,11 @@ interface ButtonProps {
   readonly onPress: () => void;
   readonly variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
   readonly disabled?: boolean;
+  /** Work in progress: shows a spinner in place of the label and ignores
+   *  presses, without the greyed-out look of a button that cannot be used. */
+  readonly busy?: boolean;
+  /** Spoken name, when the visible label alone would not say enough. */
+  readonly accessibilityLabel?: string;
   readonly style?: ViewStyle;
 }
 
@@ -24,6 +29,8 @@ export function Button({
   onPress,
   variant = 'primary',
   disabled = false,
+  busy = false,
+  accessibilityLabel,
   style,
 }: ButtonProps): React.JSX.Element {
   const press = useSharedValue(0);
@@ -33,7 +40,7 @@ export function Button({
   }));
 
   const handle = () => {
-    if (disabled) return;
+    if (disabled || busy) return;
     haptics.tap();
     onPress();
   };
@@ -46,24 +53,32 @@ export function Button({
       onPressIn={() => { press.value = withSpring(1, motion.springSnappy); }}
       onPressOut={() => { press.value = withSpring(0, motion.springSnappy); }}
       onPress={handle}
-      disabled={disabled}
+      disabled={disabled || busy}
       accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ disabled }}>
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ disabled, busy }}>
       <Animated.View style={[styles.base, variantStyle, disabledStyle, animatedStyle, style]}>
-        <Text
-          variant="button"
-          tone={
-            disabled
-              ? 'fgGhost'
-              : variant === 'primary'
-              ? 'fgInk'
-              : variant === 'danger'
-              ? 'error'
-              : 'fg'
-          }>
-          {label}
-        </Text>
+        {busy ? (
+          <ActivityIndicator
+            size="small"
+            color={variant === 'primary' ? color.fgInk : color.fgMuted}
+          />
+        ) : (
+          <Text
+            variant="button"
+            tone={
+              disabled
+                ? 'fgGhost'
+                : variant === 'primary'
+                ? 'fgInk'
+                : variant === 'danger'
+                ? 'error'
+                : 'fg'
+            }
+            style={styles.label}>
+            {label}
+          </Text>
+        )}
       </Animated.View>
     </Pressable>
   );
@@ -74,9 +89,17 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     paddingHorizontal: space.lg,
     borderRadius: radius.md,
+    // A finger-sized target whatever the label's line height comes to.
+    minHeight: 48,
     alignItems: 'center',
     justifyContent: 'center',
     flexDirection: 'row',
+  },
+  // A long label (German, or a large system font) wraps inside the button
+  // instead of running out of it.
+  label: {
+    flexShrink: 1,
+    textAlign: 'center',
   },
 });
 
@@ -108,7 +131,7 @@ const variantStyles = StyleSheet.create({
   ghost: {
     backgroundColor: 'transparent',
     borderWidth: 1,
-    borderColor: color.hairline,
+    borderColor: color.hairlineStrong,
   },
   ghostDisabled: {
     opacity: 0.4,

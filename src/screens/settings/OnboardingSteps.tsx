@@ -1,14 +1,10 @@
 import React from 'react';
-import {
-  ActivityIndicator,
-  Pressable,
-  StyleSheet,
-  TextInput,
-  View,
-} from 'react-native';
+import { StyleSheet, TextInput, View } from 'react-native';
 import type { KeyValidation } from '../../services/auth/validateApiKey';
+import { useUi } from '../../i18n/ui';
+import { BillingHelp } from './BillingHelp';
 import { KeyValidationLine } from './KeyValidationLine';
-import { Surface, Text, color, radius, space } from '../../ui';
+import { Button, Surface, Text, color, radius, space } from '../../ui';
 
 // ── Step ────────────────────────────────────────────────────────────────────
 
@@ -25,11 +21,11 @@ function Step({
     <View style={styles.step}>
       <View style={styles.stepHeader}>
         <View style={styles.stepNumber}>
-          <Text variant="mono" tone="fg" style={styles.stepNumberLabel}>
+          <Text variant="bodySmall" tone="fg">
             {number}
           </Text>
         </View>
-        <Text variant="body" tone="fg" style={styles.stepTitle}>
+        <Text variant="body" tone="fg" accessibilityRole="header" style={styles.stepTitle}>
           {title}
         </Text>
       </View>
@@ -41,12 +37,18 @@ function Step({
 // ── OnboardingSteps ─────────────────────────────────────────────────────────
 
 export interface OnboardingStepsProps {
-  readonly apiKey: string;
+  /** What is in the box. A draft: the screen stores it once it is verified,
+   *  so typing never swaps this guide for the ordinary settings page. */
+  readonly draftKey: string;
   readonly keyValidation: KeyValidation | null;
   readonly validating: boolean;
+  /** The key in the box has been verified and stored. */
   readonly keyOk: boolean;
+  readonly showBillingHelp: boolean;
   readonly onChangeKey: (v: string) => void;
-  readonly onOpenConsole: () => void;
+  readonly onOpenAccount: () => void;
+  readonly onOpenBilling: () => void;
+  readonly onOpenKeys: () => void;
   readonly onValidate: () => void;
   readonly onStart: () => void;
   readonly inputRef: React.RefObject<TextInput | null>;
@@ -54,62 +56,59 @@ export interface OnboardingStepsProps {
   readonly onApiInputBlur: () => void;
 }
 
+/**
+ * The first-launch guide, in the order the work is actually done: an account,
+ * then credit, then a key, then the paste. Each of the three trips to
+ * Mistral's website has its own button and lands on the page its step talks
+ * about — a key made before billing is switched on is the key that fails.
+ */
 export function OnboardingSteps({
-  apiKey,
+  draftKey,
   keyValidation,
   validating,
   keyOk,
+  showBillingHelp,
   onChangeKey,
-  onOpenConsole,
+  onOpenAccount,
+  onOpenBilling,
+  onOpenKeys,
   onValidate,
   onStart,
   inputRef,
   onApiInputFocus,
   onApiInputBlur,
 }: OnboardingStepsProps): React.JSX.Element {
-  const hasInput = apiKey.trim().length > 0;
+  const ui = useUi();
+  const steps = ui.onboarding;
+  const hasInput = draftKey.trim().length > 0;
   return (
     <View>
       <Text variant="body" tone="fgMuted" style={styles.onboardingIntro}>
-        To understand and translate your voice, Parly connects to an AI
-        service called Mistral. It's free and only needs an email
-        address.
+        {steps.intro}
       </Text>
 
-      <Step
-        number="1"
-        title="Create your Mistral account">
+      <Step number="1" title={steps.accountTitle}>
         <Text variant="body" tone="fgMuted" style={styles.stepBody}>
-          Tap the button below. Mistral's website will open in your
-          browser. Sign up or log in.
+          {steps.accountBody}
         </Text>
-        <Pressable
-          onPress={onOpenConsole}
-          accessibilityRole="button"
-          accessibilityLabel="Open Mistral's website"
-          style={({ pressed }) => [styles.linkBtn, pressed && styles.linkBtnPressed]}>
-          <Text variant="body" tone="fg" style={styles.linkBtnLabel}>
-            Open Mistral
-          </Text>
-          <Text variant="body" tone="fgMuted" style={styles.linkBtnArrow}>
-            ↗
-          </Text>
-        </Pressable>
+        <Button label={`${steps.accountButton}  ↗`} variant="secondary" onPress={onOpenAccount} />
       </Step>
 
-      <Step
-        number="2"
-        title="Copy your key">
+      <Step number="2" title={steps.billingTitle}>
         <Text variant="body" tone="fgMuted" style={styles.stepBody}>
-          Once you're in, tap <Text style={styles.inlineEmph}>Create new key</Text>.
-          A long code will appear on screen — long-press it and copy the
-          whole thing.
+          {steps.billingBody}
         </Text>
+        <Button label={`${steps.billingButton}  ↗`} variant="secondary" onPress={onOpenBilling} />
       </Step>
 
-      <Step
-        number="3"
-        title="Paste it here">
+      <Step number="3" title={steps.keyTitle}>
+        <Text variant="body" tone="fgMuted" style={styles.stepBody}>
+          {steps.keyBody}
+        </Text>
+        <Button label={`${steps.keyButton}  ↗`} variant="secondary" onPress={onOpenKeys} />
+      </Step>
+
+      <Step number="4" title={steps.pasteTitle}>
         <Surface style={styles.inputCard}>
           {/* Deliberately NOT secureTextEntry: the user needs to see that the
               paste took the whole key — masking it as dots hides the #1
@@ -117,65 +116,42 @@ export function OnboardingSteps({
               gains ~nothing from masking during entry on a personal device. */}
           <TextInput
             ref={inputRef}
-            value={apiKey}
+            value={draftKey}
             onChangeText={onChangeKey}
             onFocus={onApiInputFocus}
             onBlur={onApiInputBlur}
             autoCapitalize="none"
             autoCorrect={false}
             spellCheck={false}
+            editable={!keyOk}
             style={styles.input}
-            placeholder="Paste your key here"
-            placeholderTextColor={color.fgGhost}
+            placeholder={steps.placeholder}
+            placeholderTextColor={color.fgFaint}
+            accessibilityLabel={steps.placeholder}
           />
         </Surface>
-        <Text variant="bodySmall" tone="fgFaint" style={styles.tip}>
-          Long-press the box and tap <Text style={styles.inlineEmph}>Paste</Text>.
+        <Text variant="serif" tone="fgMuted" style={styles.tip}>
+          {steps.pasteTip}
         </Text>
 
-        {hasInput && (
+        {/* One primary action at a time: verify until the key works, then
+            start. A verified key no longer offers to be verified. */}
+        {hasInput && !keyOk && (
           <View style={styles.verifyZone}>
-            <Pressable
-              onPress={onValidate}
-              disabled={validating}
-              accessibilityRole="button"
-              accessibilityLabel="Verify the key"
-              style={({ pressed }) => [
-                styles.primaryBtn,
-                pressed && styles.primaryBtnPressed,
-                validating && styles.primaryBtnDisabled,
-              ]}>
-              {validating ? (
-                <ActivityIndicator color={color.fgInk} size="small" />
-              ) : (
-                <Text variant="body" tone="fgInk" style={styles.primaryBtnLabel}>
-                  Verify key
-                </Text>
-              )}
-            </Pressable>
-            <View style={styles.feedbackRow}>
-              <KeyValidationLine state={keyValidation} validating={validating} />
-            </View>
+            <Button label={steps.verify} busy={validating} onPress={onValidate} />
           </View>
         )}
+
+        {hasInput && <KeyValidationLine state={keyValidation} validating={validating} />}
+
+        <BillingHelp visible={hasInput && showBillingHelp} onOpenBilling={onOpenBilling} />
 
         {keyOk && (
           <View style={styles.successZone}>
             <Text variant="body" tone="ok" style={styles.successLine}>
-              ✓  All set. You can start talking now.
+              ✓  {steps.allSet}
             </Text>
-            <Pressable
-              onPress={onStart}
-              accessibilityRole="button"
-              accessibilityLabel="Start talking"
-              style={({ pressed }) => [
-                styles.startBtn,
-                pressed && styles.startBtnPressed,
-              ]}>
-              <Text variant="body" tone="fg" style={styles.startBtnLabel}>
-                Start talking  →
-              </Text>
-            </Pressable>
+            <Button label={`${steps.start}  →`} onPress={onStart} />
           </View>
         )}
       </Step>
@@ -208,10 +184,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginRight: space.sm,
   },
-  stepNumberLabel: {
-    fontSize: 13,
-    letterSpacing: 0,
-  },
   stepTitle: {
     flex: 1,
     fontWeight: '500',
@@ -222,10 +194,6 @@ const styles = StyleSheet.create({
   stepBody: {
     lineHeight: 22,
     marginBottom: space.md,
-  },
-  inlineEmph: {
-    fontFamily: 'monospace',
-    color: color.fg,
   },
   tip: {
     marginTop: space.xs,
@@ -242,50 +210,8 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     letterSpacing: 0.2,
   },
-  linkBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    paddingHorizontal: space.lg,
-    paddingVertical: 12,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: color.hairlineStrong,
-    backgroundColor: color.surface1,
-  },
-  linkBtnPressed: {
-    backgroundColor: color.surface2,
-  },
-  linkBtnLabel: {
-    fontWeight: '500',
-  },
-  linkBtnArrow: {
-    marginLeft: space.sm,
-    fontSize: 16,
-  },
   verifyZone: {
     marginTop: space.md,
-  },
-  feedbackRow: {
-    minHeight: 22,
-    marginTop: space.sm,
-    paddingHorizontal: 4,
-  },
-  primaryBtn: {
-    backgroundColor: color.fg,
-    paddingVertical: 14,
-    borderRadius: radius.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  primaryBtnPressed: {
-    opacity: 0.85,
-  },
-  primaryBtnDisabled: {
-    opacity: 0.4,
-  },
-  primaryBtnLabel: {
-    fontWeight: '600',
   },
   successZone: {
     marginTop: space.lg,
@@ -298,20 +224,5 @@ const styles = StyleSheet.create({
   successLine: {
     fontWeight: '500',
     marginBottom: space.sm,
-  },
-  startBtn: {
-    paddingVertical: 12,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: color.hairlineStrong,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: color.surface1,
-  },
-  startBtnPressed: {
-    backgroundColor: color.surface2,
-  },
-  startBtnLabel: {
-    fontWeight: '500',
   },
 });

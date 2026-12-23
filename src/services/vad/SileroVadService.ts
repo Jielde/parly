@@ -7,11 +7,14 @@
 // with a configurable silence hangover so short gaps (breathing, pauses) don't
 // fragment an utterance.
 //
-// Read the energy path as the primary one, not the fallback the naming
-// suggests. On the hardware this ships against the model returns 0.001–0.002
-// for speech loud enough to clip — every turn in every device log so far has
-// been decided by RMS alone, and until that is understood the two energy
-// thresholds are the detector.
+// Silero v5 does not take a bare frame: every 512-sample frame must be
+// preceded by the last 64 samples of the previous one (576 in all). Fed 512
+// alone the model still runs and returns 0.001–0.002 for any input — which is
+// what every device log showed until this was understood, and why turns were
+// decided by RMS alone and never started on a quiet microphone. Checked
+// against real speech with onnxruntime: without the context maxProb 0.01,
+// with it 1.00, at full level and at a tenth of it. The energy path remains
+// as the fallback for a model that failed to load.
 //
 // Endpointing is two-stage. `onSpeechPause` fires early (pauseHintMs) and
 // `onSpeechEnd` late (silenceHangoverMs). Silence alone is weak evidence that
@@ -43,6 +46,12 @@ export const VAD_FRAME_SAMPLES = 512;
 // Silero VAD v5 state shape: [2, 1, 128] — a single h+c tensor.
 const STATE_SIZE = 2 * 1 * 128; // = 256 floats
 const STATE_DIMS = [2, 1, 128];
+/** Samples of the previous frame the v5 model expects in front of each frame. */
+const CONTEXT_SAMPLES = 64;
+const MODEL_INPUT_SAMPLES = CONTEXT_SAMPLES + VAD_FRAME_SAMPLES;
+/** How far below the entry bar a probability may fall mid-utterance and still
+ *  count as speech — Silero's own hysteresis (0.5 to start, 0.35 to continue). */
+const PROB_SUSTAIN_MARGIN = 0.15;
 
 export interface VadConfig {
   /** Probability threshold above which a frame is considered speech (0-1). */
@@ -155,6 +164,7 @@ const SR_DATA = new BigInt64Array([16000n]);
 export class SileroVadService {
   private session: OrtSession | null = null;
   private state: Float32Array = new Float32Array(STATE_SIZE);
+  private context: Float32Array = new Float32Array(CONTEXT_SAMPLES);
   private speaking = false;
   private speakingSince = 0;
   private hangoverTimer: ReturnType<typeof setTimeout> | null = null;
@@ -180,7 +190,7 @@ export class SileroVadService {
   private readonly sessionFactory: OrtSessionFactory;
 
   constructor(config: VadConfig = {}, sessionFactory?: OrtSessionFactory) {
-    this.threshold = config.speechProbThreshold ?? 0.08;
+    this.threshold = config.speechProbThreshold ?? 0.5;
     this.hangoverMs = config.silenceHangoverMs ?? 800;
     this.pauseHintMs = config.pauseHintMs ?? 0;
     this.energyThreshold = config.energySpeechThreshold ?? 0.05;
@@ -300,6 +310,7 @@ export class SileroVadService {
     this.clearSilenceTimers();
     this.pauseHintEmitted = false;
     this.state = new Float32Array(STATE_SIZE);
+    this.context = new Float32Array(CONTEXT_SAMPLES);
     this.speaking = false;
     this.frameCount = 0;
     this.maxProbWindow = 0;
@@ -318,6 +329,7 @@ export class SileroVadService {
     this.inferenceQueue = [];
     this.inferenceRunning = false;
     this.state = new Float32Array(STATE_SIZE);
+    this.context = new Float32Array(CONTEXT_SAMPLES);
     this.frameCount = 0;
     this.maxProbWindow = 0;
     this.maxAmpWindow = 0;
@@ -356,8 +368,12 @@ export class SileroVadService {
       let prob = 0;
       if (this.session) {
         const ort = getOrt();
+        const framed = new Float32Array(MODEL_INPUT_SAMPLES);
+        framed.set(this.context);
+        framed.set(input, CONTEXT_SAMPLES);
+        this.context = framed.slice(VAD_FRAME_SAMPLES);
         const feeds = {
-          input: new ort.Tensor('float32', input, [1, VAD_FRAME_SAMPLES]),
+          input: new ort.Tensor('float32', framed, [1, MODEL_INPUT_SAMPLES]),
           state: new ort.Tensor('float32', new Float32Array(this.state), STATE_DIMS),
           sr: new ort.Tensor('int64', SR_DATA, [1]),
         } satisfies Record<string, OrtTensor>;
@@ -389,7 +405,10 @@ export class SileroVadService {
       this.maxRmsWindow = 0;
     }
 
-    const isModelSpeech = prob >= this.threshold;
+    const probBar = this.speaking
+      ? Math.max(0, this.threshold - PROB_SUSTAIN_MARGIN)
+      : this.threshold;
+    const isModelSpeech = prob >= probBar;
     // Which bar this frame has to clear depends on whether anyone is already
     // talking: starting a turn is a claim about a silent room, continuing one
     // is a claim about a sentence already in progress. See energySustainThreshold.

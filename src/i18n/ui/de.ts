@@ -1,0 +1,218 @@
+// Deutsch.
+
+import type { UiStrings } from './en';
+
+export const de: UiStrings = {
+  appLanguage: {
+    title: 'Sprache der App',
+    system: 'Automatisch',
+    systemDetail: 'Richtet sich nach der Sprache des Telefons.',
+    current: (name) => `Sprache der App: ${name}. Zum Ändern tippen.`,
+  },
+
+  pair: {
+    headline: 'Ein Live-Übersetzer\nfür zwei Stimmen.',
+    subhead:
+      'Wählen Sie für jede Person eine Sprache. Beide lassen sich später ändern, indem Sie im Gespräch auf den Namen der Sprache tippen.',
+    yourLanguage: 'Ihre Sprache',
+    otherLanguage: 'Andere Sprache',
+    tapToChoose: 'Zum Wählen tippen',
+    start: 'Starten',
+    swap: 'Die beiden Sprachen tauschen',
+    settings: 'Einstellungen',
+    openSettings: 'Einstellungen öffnen',
+    cardFilled: (role, name) =>
+      `${role}: ${name}. Tippen zum Ändern, lange drücken zum Löschen.`,
+    cardEmpty: (role) => `${role}. Zum Wählen tippen.`,
+  },
+
+  picker: {
+    title: 'Sprache wählen',
+    searchPlaceholder: 'Sprache suchen',
+    empty: 'Keine passende Sprache gefunden.',
+    suggested: 'Vorschläge',
+    all: 'Alle Sprachen',
+    close: 'Liste schließen',
+    choose: (name) => `${name} wählen`,
+  },
+
+  settings: {
+    title: 'Einstellungen.',
+    subtitle: 'Ihr Mistral-Konto, die verwendeten Namen und ein paar Optionen.',
+    welcomeTitle: 'Willkommen.',
+    welcomeSubtitle: 'Richten wir Parly in vier kurzen Schritten ein.',
+    account: 'Mistral-Konto',
+    conversation: 'Gespräch',
+    history: 'Verlauf',
+    advanced: 'Erweitert',
+    advancedHint: 'Die empfohlenen Einstellungen passen für fast alle.',
+    namesPlaceholder: 'Camille, Kenta',
+    namesLabel: 'Namen der Personen im Gespräch',
+    namesHint:
+      'Optional. Schreiben Sie die Namen der Sprechenden so, wie sie angezeigt werden sollen, durch Kommas getrennt. Namen versteht die Spracherkennung am häufigsten falsch; anhand dieser Liste werden sie korrigiert.',
+    clearHistory: 'Verlauf löschen',
+    clearHistoryQuestion: 'Das gesamte Gespräch löschen?',
+    clearHistoryDetail:
+      'Beide Hälften des Bildschirms werden geleert. Das lässt sich nicht rückgängig machen.',
+    clearHistoryConfirm: 'Löschen',
+    historyCleared: 'Das Gespräch wurde gelöscht.',
+    cancel: 'Abbrechen',
+    translation: 'Übersetzung',
+    translationChoices: {
+      'mistral-small-latest': 'Schnell (empfohlen)',
+      'ministral-3b-latest': 'Am schnellsten, weniger genau',
+      'mistral-large-latest': 'Am sorgfältigsten, deutlich langsamer',
+    },
+    listening: 'Zuhören',
+    listeningChoices: {
+      accurate: 'Sorgfältig (empfohlen)',
+      fast: 'Schnellere Antworten',
+    },
+    listeningDetails: {
+      accurate: 'Wartet etwas länger, bevor ein Wort feststeht.',
+      fast: 'Antwortet etwas früher; mehr Fehler bei schnellem Sprechen.',
+    },
+    engine: 'Spracherkennung',
+    engineCurrent: 'Aktuelle Version (empfohlen)',
+    enginePrevious: 'Vorherige Version',
+    engineHint:
+      'Wenn die aktuelle Version Sie falsch versteht oder der Freisprechmodus nicht mehr reagiert, probieren Sie die vorherige. Die Änderung gilt ab dem nächsten Satz.',
+    retires: (date) => `verfügbar bis ${date}`,
+    logs: 'Diagnoseprotokoll öffnen',
+    logsHint:
+      'Eine technische Aufzeichnung dessen, was die App getan hat. Hilfreich, wenn Sie ein Problem melden.',
+  },
+
+  key: {
+    cards: {
+      valid: {
+        title: 'Mit Mistral verbunden',
+        subtitle: 'Ihr Schlüssel ist sicher auf diesem Telefon gespeichert.',
+      },
+      invalid: {
+        title: 'Der Schlüssel funktioniert nicht',
+        subtitle:
+          'Fügen Sie unten einen neuen Schlüssel ein. Der alte bleibt erhalten, bis der neue geprüft ist.',
+      },
+      noApiAccess: {
+        title: 'Das Mistral-Konto ist noch nicht nutzbar',
+        subtitle:
+          'Der Schlüssel ist in Ordnung. Aktivieren Sie die Abrechnung bei Mistral und prüfen Sie den Schlüssel dann erneut.',
+      },
+      unvalidated: {
+        title: 'Schlüssel gespeichert, noch nicht geprüft',
+        subtitle: 'Tippen Sie auf „Schlüssel prüfen“, um zu bestätigen, dass er funktioniert.',
+      },
+    },
+    lines: {
+      checking: 'Wird geprüft…',
+      ok: 'Der Schlüssel funktioniert.',
+      malformed:
+        'Das sieht nicht nach einem Schlüssel aus. Kopieren Sie ihn noch einmal und fügen Sie ihn vollständig ein.',
+      invalid:
+        'Mistral hat diesen Schlüssel abgelehnt. Erstellen Sie einen neuen und fügen Sie ihn hier ein.',
+      noApiAccess: 'Der Schlüssel stimmt, aber das Konto hat noch keinen bezahlten Zugang.',
+      network: 'Keine Internetverbindung. Versuchen Sie es erneut, sobald Sie online sind.',
+      unknown: 'Mistral hat nicht richtig geantwortet. Versuchen Sie es in einer Minute erneut.',
+    },
+    check: 'Schlüssel prüfen',
+    change: 'Schlüssel ändern',
+    editHint:
+      'Fügen Sie den neuen Schlüssel ein. Der aktuelle Schlüssel funktioniert weiter, bis der neue geprüft ist.',
+    newKeyPlaceholder: 'Neuen Schlüssel hier einfügen',
+    verifyAndReplace: 'Prüfen und ersetzen',
+    keepCurrent: 'Aktuellen Schlüssel behalten',
+    openKeys: 'Mistral-Schlüsselseite öffnen',
+    billingHelp:
+      'Der Schlüssel stimmt, aber das zugehörige Mistral-Konto hat noch keinen bezahlten Zugang. Aktivieren Sie auf der Abrechnungsseite von Mistral die nutzungsbasierte Abrechnung („pay-as-you-go“) und laden Sie etwas Guthaben auf, oder wählen Sie einen Tarif mit API-Nutzung. Prüfen Sie den Schlüssel danach erneut.',
+    openBilling: 'Mistral-Abrechnung öffnen',
+  },
+
+  onboarding: {
+    intro:
+      'Um Ihre Stimme zu verstehen und zu übersetzen, nutzt Parly einen KI-Dienst namens Mistral, und zwar über Ihr eigenes Konto. Das Konto ist kostenlos, die Nutzung aus einer App heraus aber nicht: Mistral verlangt eine Bankkarte und etwas vorausbezahltes Guthaben. Ein Gespräch kostet etwa einen Cent pro Minute.',
+    accountTitle: 'Mistral-Konto erstellen',
+    accountBody:
+      'Tippen Sie auf die Schaltfläche unten: Die Website von Mistral öffnet sich im Browser. Registrieren Sie sich, oder melden Sie sich an, falls Sie schon ein Konto haben.',
+    accountButton: 'Mistral öffnen',
+    billingTitle: 'Etwas Guthaben aufladen',
+    billingBody:
+      'Aktivieren Sie auf der Abrechnungsseite die nutzungsbasierte Abrechnung („pay-as-you-go“) und laden Sie mit Ihrer Bankkarte einen kleinen Betrag auf; er reicht für stundenlange Gespräche. Ohne diesen Schritt funktioniert der Schlüssel nicht.',
+    billingButton: 'Abrechnungsseite öffnen',
+    keyTitle: 'Schlüssel erstellen und kopieren',
+    keyBody:
+      'Erstellen Sie auf der Schlüsselseite einen neuen Schlüssel. Ein langer Code wird nur einmal angezeigt: Halten Sie ihn gedrückt und kopieren Sie ihn vollständig.',
+    keyButton: 'Schlüsselseite öffnen',
+    pasteTitle: 'Hier einfügen',
+    placeholder: 'Schlüssel hier einfügen',
+    pasteTip: 'Halten Sie das Feld gedrückt und tippen Sie auf „Einfügen“.',
+    verify: 'Schlüssel prüfen',
+    allSet: 'Alles bereit. Sie können jetzt sprechen.',
+    start: 'Gespräch beginnen',
+  },
+
+  logs: {
+    title: 'Diagnoseprotokoll',
+    eyebrow: (count) => `Parly  ·  Diagnose  ·  ${count} Einträge`,
+    empty: 'Noch keine Einträge.',
+    share: 'Teilen',
+    shareTitle: 'Parly-Diagnoseprotokoll',
+    clear: 'Protokoll löschen',
+    clearQuestion: 'Das gesamte Protokoll löschen?',
+    clearDetail: 'Falls Sie gebeten wurden, es zu senden, teilen Sie es zuerst.',
+    clearConfirm: 'Löschen',
+  },
+
+  crash: {
+    title: 'Etwas ist schiefgelaufen.',
+    restart: 'Schließen Sie die App und öffnen Sie sie erneut, um fortzufahren.',
+  },
+
+  banner: {
+    noKey: {
+      eyebrow: 'Bevor es losgeht',
+      body: 'Verbinden Sie Parly mit Ihrem Mistral-Konto.',
+      hint: 'Tippen Sie hier, wir führen Sie Schritt für Schritt.',
+    },
+    invalid: {
+      eyebrow: 'Verbindungsproblem',
+      body: 'Der Schlüssel funktioniert nicht.',
+      hint: 'Tippen Sie hier, um das zu beheben.',
+    },
+  },
+
+  languageNames: {
+    en: 'Englisch',
+    es: 'Spanisch',
+    fr: 'Französisch',
+    de: 'Deutsch',
+    it: 'Italienisch',
+    pt: 'Portugiesisch',
+    nl: 'Niederländisch',
+    ru: 'Russisch',
+    uk: 'Ukrainisch',
+    pl: 'Polnisch',
+    cs: 'Tschechisch',
+    el: 'Griechisch',
+    tr: 'Türkisch',
+    ar: 'Arabisch',
+    he: 'Hebräisch',
+    fa: 'Persisch',
+    hi: 'Hindi',
+    bn: 'Bengalisch',
+    ur: 'Urdu',
+    zh: 'Chinesisch',
+    ja: 'Japanisch',
+    ko: 'Koreanisch',
+    vi: 'Vietnamesisch',
+    th: 'Thailändisch',
+    id: 'Indonesisch',
+    sv: 'Schwedisch',
+    no: 'Norwegisch',
+    da: 'Dänisch',
+    fi: 'Finnisch',
+    ro: 'Rumänisch',
+    hu: 'Ungarisch',
+    sw: 'Suaheli',
+  },
+};

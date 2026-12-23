@@ -14,12 +14,20 @@
 //   untouched. Nothing is added to the scene, so there is nothing to have an
 //   edge.
 //
-// Why the caller must also pad the scroll content by `height`:
-//   The mask is static — it always fades the two bands. Padding the content by
-//   the same amount parks the resting text below the top band and above the
-//   bottom one, so nothing is dimmed while it fits; text only dissolves as it
-//   travels through a band on its way out of view. That keeps the newest line
-//   at full strength, which is the one line that always matters.
+// Why the caller must also pad the scroll content:
+//   A band always fades whatever is under it. Padding each end of the content
+//   by that band's resting height parks the resting text below the top band
+//   and above the bottom one, so nothing is dimmed while it fits; text only
+//   dissolves as it travels through a band on its way out of view. That keeps
+//   the newest line at full strength, which is the one line that always matters.
+//
+// Why the band heights are live values:
+//   A band no taller than the padding is too short for display type — a 42 pt
+//   line passing through an 18 pt band still reads as sliced in half. So the
+//   caller deepens a band once text has actually scrolled out behind it (see
+//   screens/conversation/fade.ts), and shrinks it back when that end is at
+//   rest. The heights are shared values so this follows the scroll on the UI
+//   thread; only the mask's two gradient views resize, never the content.
 //
 // The fallback:
 //   RNCMaskedView is a legacy Android ViewGroupManager reached through Fabric's
@@ -30,6 +38,7 @@
 
 import React from 'react';
 import { StyleSheet, UIManager, View, type StyleProp, type ViewStyle } from 'react-native';
+import Animated, { useAnimatedStyle, type SharedValue } from 'react-native-reanimated';
 import MaskedView from '@react-native-masked-view/masked-view';
 import LinearGradient from 'react-native-linear-gradient';
 
@@ -52,25 +61,38 @@ function isMaskSupported(): boolean {
 }
 
 interface FadeEdgesProps {
-  /** Height of each fade band, in points. Pad the scroll content to match. */
-  readonly height: number;
+  /** Height of the fade band at the top, in points. Pad the scroll content's
+   *  top by this value's resting height. */
+  readonly top: SharedValue<number>;
+  /** Same, for the bottom. */
+  readonly bottom: SharedValue<number>;
   readonly style?: StyleProp<ViewStyle>;
   readonly children: React.ReactNode;
 }
 
-export function FadeEdges({ height, style, children }: FadeEdgesProps): React.JSX.Element {
+export function FadeEdges(props: FadeEdgesProps): React.JSX.Element {
   if (!isMaskSupported()) {
-    return <View style={style}>{children}</View>;
+    return <View style={props.style}>{props.children}</View>;
   }
+  return <MaskedFade {...props} />;
+}
+
+function MaskedFade({ top, bottom, style, children }: FadeEdgesProps): React.JSX.Element {
+  const topStyle = useAnimatedStyle(() => ({ height: top.value }));
+  const bottomStyle = useAnimatedStyle(() => ({ height: bottom.value }));
 
   return (
     <MaskedView
       style={style}
       maskElement={
         <View style={styles.mask}>
-          <LinearGradient colors={TOP_BAND} style={{ height }} />
+          <Animated.View style={topStyle}>
+            <LinearGradient colors={TOP_BAND} style={StyleSheet.absoluteFill} />
+          </Animated.View>
           <View style={styles.keep} />
-          <LinearGradient colors={BOTTOM_BAND} style={{ height }} />
+          <Animated.View style={bottomStyle}>
+            <LinearGradient colors={BOTTOM_BAND} style={StyleSheet.absoluteFill} />
+          </Animated.View>
         </View>
       }>
       {children}

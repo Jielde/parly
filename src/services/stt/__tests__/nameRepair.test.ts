@@ -1,8 +1,12 @@
 import { buildNameIndex, phoneticKey, repairNames } from '../nameRepair';
-import { COMMON_NAMES, DEFAULT_PEOPLE, commonNamesFor } from '../../../app/names';
+import {
+  COMMON_NAMES,
+  LEGACY_SEEDED_PEOPLE as PEOPLE,
+  commonNamesFor,
+} from '../../../app/names';
 
 const PAIR = ['es', 'en'];
-const index = buildNameIndex(DEFAULT_PEOPLE, commonNamesFor(PAIR));
+const index = buildNameIndex(PEOPLE, commonNamesFor(PAIR));
 
 const repaired = (text: string): string => repairNames(text, index, PAIR).text;
 
@@ -78,7 +82,7 @@ describe('repairNames', () => {
       'Es el salvador del equipo.', // Salvador / Salvatore
     ];
     const wide = buildNameIndex(
-      DEFAULT_PEOPLE,
+      PEOPLE,
       commonNamesFor(['es', 'en', 'de', 'it', 'fr', 'pt']),
     );
     for (const s of sentences) {

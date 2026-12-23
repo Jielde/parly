@@ -2,10 +2,29 @@
 //
 // Hits GET /v1/models with the candidate key and a short timeout. The
 // endpoint costs nothing and gates on Authorization, so it's the cleanest
-// "does this key work?" probe.
+// "does this key exist?" probe.
+//
+// It is not a "does this key work?" probe, though. Mistral's Free mode hands
+// out keys that list models happily and then refuse every model request with
+// HTTP 402 (code 2314, "You need a subscription to access this API.") until
+// the account has pay-as-you-go credits or a plan that includes API usage. A
+// green KEY VALID over a key that cannot transcribe a syllable is the worst
+// thing this screen could say, so a key that lists models is then asked for
+// one token of chat — the smallest request billing actually gates.
 
 const MODELS_ENDPOINT = 'https://api.mistral.ai/v1/models';
+const CHAT_ENDPOINT = 'https://api.mistral.ai/v1/chat/completions';
 const TIMEOUT_MS = 6_000;
+// Its own, shorter budget: the key is already known good by the time this
+// runs, and a slow answer here must not turn a valid key into a spinner.
+const ACCESS_TIMEOUT_MS = 5_000;
+// One output token on the cheapest chat model the app already uses. On a
+// billed account this costs a few millionths of a dollar per verification.
+const ACCESS_PROBE_BODY = JSON.stringify({
+  model: 'mistral-small-latest',
+  max_tokens: 1,
+  messages: [{ role: 'user', content: 'ok' }],
+});
 
 export type KeyValidation =
   | { readonly status: 'ok' }
@@ -13,6 +32,10 @@ export type KeyValidation =
   | { readonly status: 'malformed' }
   /** Well-formed, and the server said no. */
   | { readonly status: 'invalid' }
+  /** A real key on an account whose plan carries no API usage (or whose
+   *  credits or spending limit ran out): it authenticates, and every model
+   *  request comes back 402. Billing's to fix, not the paste's. */
+  | { readonly status: 'noApiAccess' }
   | { readonly status: 'network' }
   | { readonly status: 'unknown'; readonly httpStatus: number };
 
@@ -61,11 +84,44 @@ export async function validateMistralApiKey(key: string): Promise<KeyValidation>
       headers: { Authorization: `Bearer ${trimmed}` },
       signal: ctrl.signal,
     });
-    if (res.status === 200) return { status: 'ok' };
+    if (res.status === 200) {
+      return (await hasApiAccess(trimmed)) ? { status: 'ok' } : { status: 'noApiAccess' };
+    }
     if (res.status === 401 || res.status === 403) return { status: 'invalid' };
+    if (res.status === PAYMENT_REQUIRED) return { status: 'noApiAccess' };
     return { status: 'unknown', httpStatus: res.status };
   } catch {
     return { status: 'network' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const PAYMENT_REQUIRED = 402;
+
+/**
+ * Whether a key that already authenticated can make a model request.
+ *
+ * Only a 402 answers no. Everything else — a 429, a 5xx, a timeout, a model
+ * id retired out from under us, a dropped connection — says nothing about
+ * billing, and the key has already passed the check that is about the key. A
+ * probe that could fail a good key on a bad afternoon would be worse than no
+ * probe, so doubt resolves to yes and the first real turn gets to be the
+ * judge.
+ */
+async function hasApiAccess(key: string): Promise<boolean> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ACCESS_TIMEOUT_MS);
+  try {
+    const res = await fetch(CHAT_ENDPOINT, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: ACCESS_PROBE_BODY,
+      signal: ctrl.signal,
+    });
+    return res.status !== PAYMENT_REQUIRED;
+  } catch {
+    return true;
   } finally {
     clearTimeout(timer);
   }

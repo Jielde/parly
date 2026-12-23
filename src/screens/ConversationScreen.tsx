@@ -1,14 +1,23 @@
 // ConversationScreen — bidirectional translation surface (Dusk).
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, Pressable, StatusBar, StyleSheet, View, type AppStateStatus } from 'react-native';
+import {
+  AppState,
+  Linking,
+  Pressable,
+  StatusBar,
+  StyleSheet,
+  View,
+  type AppStateStatus,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useSettingsStore } from '../store/settingsStore';
-import { useConversationStore } from '../store/conversationStore';
+import { useConversationStore, type NoticeAction } from '../store/conversationStore';
 import { useNetworkStore } from '../store/networkStore';
 import { getOrchestrator } from '../services/pipeline/orchestrator';
 import { validateMistralApiKey } from '../services/auth/validateApiKey';
+import { keyStatusAfter } from './settings/keyStatus';
 import {
   STREAMING_DELAY_ACCURATE_MS,
   STREAMING_DELAY_FAST_MS,
@@ -17,6 +26,7 @@ import type { PersonId } from '../app/types';
 import type { RootStackParamList } from '../navigation/types';
 import { HANDS_FREE_ENABLED } from '../app/featureFlags';
 import { stringsFor } from '../i18n/strings';
+import { uiStrings, useUi } from '../i18n/ui';
 import {
   DuskBackdrop,
   LanguagePickerSheet,
@@ -31,6 +41,8 @@ import { SeamBloom } from '../ui/animations/SeamBloom';
 import { SpeakerHalf } from './conversation/SpeakerHalf';
 import { NetworkPill } from './conversation/NetworkPill';
 import { findLastTurn, useTurnHaptics } from './conversation/helpers';
+import { CHROME_MAX_FONT_SCALE } from './conversation/halfLayout';
+import { stopArmed } from './conversation/thread';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Conversation'>;
 
@@ -40,6 +52,11 @@ type PickerSlot = 'partner' | 'self' | null;
 const PREWARM_DEBOUNCE_MS = 500;
 /** Delay before silently validating a key the user never verified. */
 const BACKGROUND_VALIDATE_DELAY_MS = 800;
+/** How long "tap a button to exit" stays beside the discs each time
+ *  hands-free starts. */
+const HF_HINT_MS = 5000;
+/** Android's own text-to-speech settings page, where a voice is installed. */
+const TTS_SETTINGS_INTENT = 'com.android.settings.TTS_SETTINGS';
 
 export function ConversationScreen({ navigation }: Props): React.JSX.Element {
   const insets = useSafeAreaInsets();
@@ -51,6 +68,7 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
   const setKeyStatus = useSettingsStore(s => s.setKeyStatus);
   const translationModel = useSettingsStore(s => s.translationModel);
   const transcriptionMode = useSettingsStore(s => s.transcriptionMode);
+  const sttModel = useSettingsStore(s => s.sttModel);
   const people = useSettingsStore(s => s.people);
   const hfDiscovered = useSettingsStore(s => s.hfDiscovered);
   const setHfDiscovered = useSettingsStore(s => s.setHfDiscovered);
@@ -64,6 +82,9 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
   const [pickerSlot, setPickerSlot] = useState<PickerSlot>(null);
   const [hfFirstRun, setHfFirstRun] = useState(false);
   const [isHfPaused, setIsHfPaused] = useState(false);
+  const [hfHint, setHfHint] = useState(false);
+  // When the last push-to-talk hold was let go — see `stopArmed`.
+  const releasedAtRef = useRef(0);
 
   // SeamBloom directional pulse state.
   const [seamPulseDir, setSeamPulseDir] = useState<0 | 1 | -1>(0);
@@ -76,6 +97,7 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
     getOrchestrator().configure({
       apiKey,
       translationModel,
+      sttModel,
       sttStreamingDelayMs:
         transcriptionMode === 'fast'
           ? STREAMING_DELAY_FAST_MS
@@ -87,20 +109,23 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
       void getOrchestrator().prewarm().catch(() => {});
     }, PREWARM_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [apiKey, translationModel, transcriptionMode, people, keyStatus]);
+  }, [apiKey, translationModel, transcriptionMode, sttModel, people, keyStatus]);
 
   // A key that was pasted but never verified gets checked silently in the
   // background: garbage flips to 'invalid' (banner + disabled discs) instead
-  // of sailing into a failing first turn under a green badge.
+  // of sailing into a failing first turn under a green badge. An account that
+  // had no API access is asked again the same way, so adding credit at Mistral
+  // heals here without a trip through Settings; the same verdict twice sets
+  // the same status and does not re-run this.
   useEffect(() => {
-    if (!apiKey || keyStatus !== 'unvalidated' || networkState === 'offline') return;
+    if (!apiKey || networkState === 'offline') return;
+    if (keyStatus !== 'unvalidated' && keyStatus !== 'noApiAccess') return;
     let cancelled = false;
     const timer = setTimeout(() => {
       void validateMistralApiKey(apiKey).then(result => {
         if (cancelled) return;
-        if (result.status === 'ok') setKeyStatus('valid');
-        else if (result.status === 'invalid' || result.status === 'malformed') setKeyStatus('invalid');
-        // network/unknown: leave 'unvalidated' — never punish a flaky link.
+        // network/unknown leave it where it was — never punish a flaky link.
+        setKeyStatus(keyStatusAfter(result, keyStatus));
       });
     }, BACKGROUND_VALIDATE_DELAY_MS);
     return () => {
@@ -130,6 +155,28 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
     };
   }, []);
 
+  // Leaving for Settings keeps this screen mounted underneath, so the effect
+  // above does not run. A hold cannot survive the trip — the finger has left
+  // the disc — but a recording a screen reader toggled on can, and would keep
+  // the microphone open for as long as the owner stays away. Hands-free is
+  // left alone: it is a mode somebody switched on, not a press in progress.
+  useEffect(
+    () =>
+      navigation.addListener('blur', () => {
+        if (getOrchestrator().isHandsFreeActive()) return;
+        void getOrchestrator().cancelTurn().catch(() => {});
+      }),
+    [navigation],
+  );
+
+  // The same for a language sheet opening over the thread: whoever is
+  // recording is done speaking for now. Ended, not cancelled — what was said
+  // is still translated, as on a release.
+  useEffect(() => {
+    if (pickerSlot === null) return;
+    void getOrchestrator().endTurn().catch(() => {});
+  }, [pickerSlot]);
+
   const activeTurn = useMemo(
     () => turns.find(t => t.id === activeTurnId) ?? null,
     [turns, activeTurnId],
@@ -152,6 +199,19 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
       if (conversationMode === 'ptt') setHfFirstRun(false);
       prevModeRef.current = conversationMode;
     }
+  }, [conversationMode]);
+
+  // In hands-free a disc looks like the talk button it is in push-to-talk,
+  // and touching it switches the mode off. Each time the mode starts, both
+  // halves say so beside the disc for a few seconds.
+  useEffect(() => {
+    if (conversationMode !== 'hf') return;
+    setHfHint(true);
+    const timer = setTimeout(() => setHfHint(false), HF_HINT_MS);
+    return () => {
+      clearTimeout(timer);
+      setHfHint(false);
+    };
   }, [conversationMode]);
 
   // Clear HF first-run when first translation fires.
@@ -178,7 +238,10 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
   const noKey = apiKey.trim() === '';
   // Discs disable for a MISSING or definitively INVALID key. A merely
   // unverified key stays usable — background validation is racing, and an
-  // offline start with a good stored key must not lock the table.
+  // offline start with a good stored key must not lock the table. An account
+  // without API access ('noApiAccess') stays usable too: that verdict rests on
+  // reading a 402 nobody here has seen from the live service, and it clears
+  // the moment credit is added — a turn that does fail says to open Settings.
   const keyBlocked = noKey || keyStatus === 'invalid';
   const hasLanguages = Boolean(personA.language && personB.language);
   const showHfToggle = HANDS_FREE_ENABLED && !keyBlocked && hasLanguages;
@@ -228,6 +291,7 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
 
   const handleMicPressOut = () => {
     if (isHfActive) return;
+    releasedAtRef.current = Date.now();
     void getOrchestrator().endTurn().catch(err => {
       console.warn('[Conversation] endTurn failed:', err);
     });
@@ -247,6 +311,34 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
     });
   }, [isHfActive]);
 
+  // The visible way to do the same in push-to-talk: once the speaker has let
+  // go, both discs show a stop square. Not in hands-free, where a tap on a
+  // disc already means "leave hands-free".
+  const handleStop = useCallback(() => {
+    if (!stopArmed(Date.now(), releasedAtRef.current)) return;
+    handleInterrupt();
+  }, [handleInterrupt]);
+
+  // The step a notice offers its reader. Only the owner's half carries one.
+  const handleNoticeAction = useCallback(
+    (action: NoticeAction) => {
+      if (action === 'parlySettings') {
+        navigation.navigate('Settings');
+        return;
+      }
+      const opening =
+        action === 'ttsSettings'
+          ? // Not every phone has that page under this name: fall back to
+            // the app's own system page rather than do nothing.
+            Linking.sendIntent(TTS_SETTINGS_INTENT).catch(() => Linking.openSettings())
+          : Linking.openSettings();
+      void opening.catch(err => {
+        console.warn('[Conversation] could not open phone settings:', err);
+      });
+    },
+    [navigation],
+  );
+
   const handleHfTap = useCallback(() => {
     if (!isHfActive) return;
     void getOrchestrator().disableHandsFree().catch(err => {
@@ -263,14 +355,22 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
         console.warn('[Conversation] disableHandsFree failed:', err);
       });
     } else {
-      if (!personA.language || !personB.language) return;
-      void getOrchestrator()
-        .enableHandsFree(personA.language, personB.language)
+      const { language: pairA } = personA;
+      const { language: pairB } = personB;
+      if (!pairA || !pairB) return;
+      const orchestrator = getOrchestrator();
+      // Hands-free cannot start over a push-to-talk turn, and a tap that does
+      // nothing is the one answer this control may not give: the turn in
+      // flight is stopped first, exactly as its stop square would, and the
+      // mode the tap asked for follows. `cancelTurn` is a no-op when idle.
+      void orchestrator
+        .cancelTurn()
+        .then(() => orchestrator.enableHandsFree(pairA, pairB))
         .catch(err => {
           console.warn('[Conversation] enableHandsFree failed:', err);
         });
     }
-  }, [isHfActive, personA.language, personB.language, hfDiscovered, setHfDiscovered]);
+  }, [isHfActive, personA, personB, hfDiscovered, setHfDiscovered]);
 
   const onPickLanguage = (code: string) => {
     if (pickerSlot === 'partner') setPersonLanguage('B', code);
@@ -287,32 +387,33 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
   const bottomIncomingTurn = lastTurnB;
 
   // The half-duplex lock, made honest in the affordance (not just a silent
-  // guard): while a turn is in flight, only the recording speaker's own disc
-  // stays live (they're holding it); everything else is visibly disabled.
+  // guard): while one person is recording, only their own disc stays live
+  // (they're holding it) and the other is visibly disabled. From the release
+  // until the turn is over, neither disc can start anything — both become the
+  // way to stop the translation instead (`canStop`).
   const turnBusy =
     !isHfActive &&
     activeTurn !== null &&
     activeTurn.stage !== 'done' &&
     activeTurn.stage !== 'error';
+  const recordingSide =
+    turnBusy && activeTurn?.stage === 'recording' ? activeTurn.speakerId : null;
+  const canStop = turnBusy && recordingSide === null;
   const discDisabled = (side: PersonId): boolean =>
-    keyBlocked ||
-    (turnBusy && !(activeTurn?.speakerId === side && activeTurn?.stage === 'recording'));
+    keyBlocked || (recordingSide !== null && recordingSide !== side);
 
   // Hands-free lives on the seam now (SeamControl), not in the footer.
   const hfMode: SeamControlMode = !isHfActive ? 'off' : isHfPaused ? 'paused' : 'on';
 
+  // The key banner is the owner's business, so it speaks the app language
+  // (src/i18n/ui), like the Settings page it leads to.
+  const ui = useUi();
+  // Each half's chrome speaks its reader's conversation language.
+  const ownerStrings = stringsFor(personA.language);
   const bannerCopy = noKey
-    ? {
-        eyebrow: 'BEFORE WE START',
-        body: 'Connect Parly to its brain.',
-        hint: "Tap here — we'll walk you through it.",
-      }
+    ? ui.banner.noKey
     : keyStatus === 'invalid'
-    ? {
-        eyebrow: 'CONNECTION PROBLEM',
-        body: "That key isn't working.",
-        hint: 'Tap here to fix it.',
-      }
+    ? ui.banner.invalid
     : null;
 
   return (
@@ -336,15 +437,26 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
             notice={notices.person_b}
             accent={color.accentB}
             accentRing={color.accentBRing}
-            edgePadding={insets.top + space.md}
+            accentEdge={color.accentBEdge}
+            // Same row as the bottom half, seen from the partner's side:
+            // chip in their left corner, pill in their right, kept clear of
+            // the status bar by the edge padding.
+            identityAt="edge"
+            edgePadding={insets.top + space.xxs}
             edgeContent={<NetworkPill state={networkState} lang={personB.language} />}
             disabled={discDisabled('person_b')}
             firstRun={firstRun}
+            canStop={canStop}
             firstHfRun={hfFirstRun}
+            hfHint={hfHint}
+            // The guest's picker reads in the guest's language where the
+            // interface ships in it (English otherwise) — so does its name.
+            changeLanguageLabel={uiStrings(personB.language).picker.title}
             onPressIn={() => handleMicPressIn('person_b')}
             onPressOut={handleMicPressOut}
             onTap={handleHfTap}
             onInterrupt={handleInterrupt}
+            onStop={handleStop}
             onChangeLanguage={() => setPickerSlot('partner')}
           />
         </View>
@@ -362,7 +474,11 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
           notice={notices.person_a}
           accent={color.accentA}
           accentRing={color.accentARing}
-          edgePadding={insets.bottom + space.md}
+          accentEdge={color.accentAEdge}
+          // One row along the bottom of the screen, just above the gesture
+          // bar: language chip in the left corner, pill + settings in the right.
+          identityAt="edge"
+          edgePadding={insets.bottom + space.xxs}
           edgeContent={
             <View style={styles.bottomEdge}>
               {/* The pill lives on BOTH edges — connection state must be
@@ -370,23 +486,30 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
               <NetworkPill state={networkState} lang={personA.language} />
               <View style={styles.edgeGap} />
               <Pressable
+                style={styles.settingsHit}
                 onPress={() => navigation.navigate('Settings')}
-                hitSlop={14}
+                hitSlop={8}
                 accessibilityRole="button"
-                accessibilityLabel="Settings">
-                <Text variant="serif" tone="fgFaint" style={styles.settingsLink}>
-                  settings
+                accessibilityLabel={ownerStrings.openSettings}>
+                {/* fgMuted: this word is the only way to the settings. */}
+                <Text variant="serif" tone="fgMuted" maxFontSizeMultiplier={CHROME_MAX_FONT_SCALE}>
+                  {ownerStrings.settings}
                 </Text>
               </Pressable>
             </View>
           }
           disabled={discDisabled('person_a')}
           firstRun={firstRun}
+          canStop={canStop}
           firstHfRun={hfFirstRun}
+          hfHint={hfHint}
+          changeLanguageLabel={ui.picker.title}
           onPressIn={() => handleMicPressIn('person_a')}
           onPressOut={handleMicPressOut}
           onTap={handleHfTap}
           onInterrupt={handleInterrupt}
+          onStop={handleStop}
+          onNoticeAction={handleNoticeAction}
           onChangeLanguage={() => setPickerSlot('self')}
         />
       </View>
@@ -400,7 +523,9 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
           // Until first use, the wave carries its name — one label per
           // reader, each in their own language, the top one flipped.
           hintTop={hfDiscovered ? null : stringsFor(personB.language).handsFree}
-          hintBottom={hfDiscovered ? null : stringsFor(personA.language).handsFree}
+          hintBottom={hfDiscovered ? null : ownerStrings.handsFree}
+          accessibilityLabel={ownerStrings.a11yHandsFree}
+          pausedLabel={ownerStrings.notices.hfPaused}
           onToggle={handleToggleHf}
         />
       )}
@@ -409,9 +534,11 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
         <View style={styles.bannerWrap} pointerEvents="box-none">
           <Pressable
             style={styles.banner}
+            accessibilityRole="button"
+            accessibilityLabel={`${bannerCopy.body} ${bannerCopy.hint}`}
             onPress={() => navigation.navigate('Settings')}>
-            <Text variant="caption" tone="fgFaint" style={styles.bannerEyebrow}>
-              {bannerCopy.eyebrow}
+            <Text variant="caption" tone="fgMuted" style={styles.bannerEyebrow}>
+              {bannerCopy.eyebrow.toUpperCase()}
             </Text>
             <Text variant="body" tone="fg" style={styles.bannerBody}>
               {bannerCopy.body}
@@ -426,6 +553,8 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
       <LanguagePickerSheet
         side="top"
         visible={pickerSlot === 'partner'}
+        uiLanguage={personB.language}
+        selectedCode={personB.language}
         excludeCode={personA.language}
         onSelect={onPickLanguage}
         onClose={() => setPickerSlot(null)}
@@ -433,6 +562,7 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
       <LanguagePickerSheet
         side="bottom"
         visible={pickerSlot === 'self'}
+        selectedCode={personA.language}
         excludeCode={personB.language}
         onSelect={onPickLanguage}
         onClose={() => setPickerSlot(null)}
@@ -446,15 +576,23 @@ const styles = StyleSheet.create({
   half: { flex: 1 },
   flipped: { flex: 1, transform: [{ rotate: '180deg' }] },
 
-  settingsLink: {
-    paddingVertical: space.xs,
+  // The link is a word; its touch box is a full 48 pt square-or-wider that
+  // reaches into the screen margin, so the word still sits on the margin line.
+  settingsHit: {
+    minHeight: 48,
+    minWidth: 48,
+    justifyContent: 'center',
+    alignItems: 'flex-end',
+    paddingHorizontal: space.sm,
+    marginRight: -space.sm,
   },
   bottomEdge: {
     flexDirection: 'row',
     alignItems: 'center',
   },
+  // With the link's own left padding this keeps pill and word 20 pt apart.
   edgeGap: {
-    width: space.lg,
+    width: space.lg - space.sm,
   },
 
   bannerWrap: {

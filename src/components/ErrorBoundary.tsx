@@ -1,5 +1,7 @@
 import React from 'react';
 import { StyleSheet, View } from 'react-native';
+import { deviceLocale, resolveUiLanguage, uiStrings, type UiStrings } from '../i18n/ui';
+import { useSettingsStore } from '../store/settingsStore';
 import { Text, color, space } from '../ui';
 
 interface Props {
@@ -9,6 +11,21 @@ interface Props {
 interface State {
   readonly hasError: boolean;
   readonly error: Error | null;
+}
+
+/**
+ * The crash screen's words, in the app language. Read straight from the
+ * store — a class component has no hooks — and guarded: this runs because
+ * something already broke, and the screen that says so must not be the next
+ * thing to break. English if the language cannot be worked out.
+ */
+function crashStrings(): UiStrings['crash'] {
+  try {
+    const choice = useSettingsStore.getState().appLanguage;
+    return uiStrings(resolveUiLanguage(choice, deviceLocale())).crash;
+  } catch {
+    return uiStrings('en').crash;
+  }
 }
 
 export class ErrorBoundary extends React.Component<Props, State> {
@@ -27,17 +44,23 @@ export class ErrorBoundary extends React.Component<Props, State> {
 
   render(): React.ReactNode {
     if (this.state.hasError) {
+      const copy = crashStrings();
+      const detail = this.state.error?.message;
       return (
         <View style={styles.root}>
           <Text variant="serifHero" tone="fg" style={styles.title}>
-            Something went wrong.
+            {copy.title}
           </Text>
           <Text variant="body" tone="fgMuted" style={styles.message}>
-            {this.state.error?.message ?? 'Unknown error'}
+            {copy.restart}
           </Text>
-          <Text variant="bodySmall" tone="fgFaint" style={styles.hint}>
-            Restart the app to continue.
-          </Text>
+          {/* The technical message, as it came: small print for whoever is
+              asked to look into it, not something to translate. */}
+          {detail ? (
+            <Text variant="bodySmall" tone="fgFaint" selectable style={styles.hint}>
+              {detail}
+            </Text>
+          ) : null}
         </View>
       );
     }

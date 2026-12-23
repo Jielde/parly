@@ -37,15 +37,24 @@
 // rather than from a conversation.
 
 /**
- * The people in this conversation. Seeded with the names the app's owner asked
- * for; editable in Settings, one per line or comma-separated.
+ * The people in this conversation: nobody, until the owner says who. Editable
+ * in Settings, comma-separated or one per line.
  *
- * Spelling is a choice the list makes: whatever is written here is what the
+ * Spelling is a choice the list makes: whatever is written there is what the
  * transcript will be rewritten to. "Cycy" and "Sisi" are the same name and
  * sound identical, so only one of them can win — swap the order to change
  * which.
  */
-export const DEFAULT_PEOPLE: readonly string[] = [
+export const DEFAULT_PEOPLE: readonly string[] = [];
+
+/**
+ * The list earlier builds shipped as the default: the first owner's own
+ * circle. An install that still holds exactly this never chose it, and short
+ * entries like "Ana" and "Ale" rewrite ordinary words in other people's
+ * conversations, so reading the settings file empties it (settingsStore).
+ * The repair tests keep using it as a realistic set of names.
+ */
+export const LEGACY_SEEDED_PEOPLE: readonly string[] = [
   'Pablo',
   'Cycy',
   'Ana',
@@ -137,6 +146,14 @@ export function commonNamesFor(langs: readonly string[]): readonly string[] {
     if (common) out.push(...common);
   }
   return out;
+}
+
+/** Whether a stored list is the old shipped default, untouched. */
+export function isLegacySeededPeople(people: readonly string[]): boolean {
+  return (
+    people.length === LEGACY_SEEDED_PEOPLE.length &&
+    people.every((name, i) => name === LEGACY_SEEDED_PEOPLE[i])
+  );
 }
 
 /** Parse the Settings text field: commas or newlines, blanks dropped. */

@@ -41,10 +41,71 @@ const ENQUEUE_TIMEOUT_MS = 300_000;
 // the sentence the listener is waiting for, that is latency we are adding to
 // save latency. Re-warm only after a real lull.
 const WARM_TTL_MS = 20_000;
+/** How long a "no voice for this language" verdict is trusted before the
+ *  engine is asked again. Long enough that a conversation does not walk the
+ *  lookup ladder on every sentence; short enough that a voice installed from
+ *  the notice is in use within the same conversation. */
+const VOICE_RECHECK_MS = 60_000;
 
-interface CachedVoice {
+/** The part of a `react-native-tts` voice that choosing between them reads. */
+export interface InstalledVoice {
   readonly id: string;
+  /** BCP-47 tag as the engine reports it — "ja-JP", sometimes "ja_JP". */
   readonly language: string;
+  readonly quality: number;
+  readonly networkConnectionRequired: boolean;
+  readonly notInstalled: boolean;
+}
+
+/**
+ * The voice to read `language` with, or undefined when none is installed.
+ *
+ * The engine lists voices in no useful order, and taking the first one for a
+ * base language was a draw: Spanish read by es-US when es-ES was installed, a
+ * network voice — which stalls a sentence on the round trip — picked over the
+ * offline one beside it, the 100-quality variant over the 400. So, in order:
+ *
+ *   1. the locale the app means by this language (`ja` is ja-JP, `pt` is
+ *      pt-BR; a full tag is taken at its word) over the language's others;
+ *   2. a voice that synthesises on the device over one that needs the network;
+ *   3. the higher quality figure;
+ *   4. the id, so the same device always answers the same voice.
+ *
+ * A voice for another base language is never returned. Reading Japanese with
+ * whatever is installed is the failure the 'no-voice' notice exists to
+ * prevent.
+ */
+export function pickVoice(
+  voices: readonly InstalledVoice[],
+  language: string,
+): InstalledVoice | undefined {
+  const base = baseLanguage(language);
+  const wanted = normalizeTag(toTtsLocale(language));
+  let best: InstalledVoice | undefined;
+  for (const voice of voices) {
+    if (voice.notInstalled || baseLanguage(voice.language) !== base) continue;
+    if (best === undefined || outranks(voice, best, wanted)) best = voice;
+  }
+  return best;
+}
+
+function outranks(a: InstalledVoice, b: InstalledVoice, wantedLocale: string): boolean {
+  const aExact = normalizeTag(a.language) === wantedLocale;
+  const bExact = normalizeTag(b.language) === wantedLocale;
+  if (aExact !== bExact) return aExact;
+  if (a.networkConnectionRequired !== b.networkConnectionRequired) {
+    return !a.networkConnectionRequired;
+  }
+  // Engines that report no quality at all must not win or lose on NaN.
+  const aQuality = Number.isFinite(a.quality) ? a.quality : 0;
+  const bQuality = Number.isFinite(b.quality) ? b.quality : 0;
+  if (aQuality !== bQuality) return aQuality > bQuality;
+  return a.id < b.id;
+}
+
+/** "ja_JP" and "ja-jp" are the same locale to everything that compares them. */
+function normalizeTag(tag: string): string {
+  return tag.replace(/_/g, '-').toLowerCase();
 }
 
 /** What `Tts.addEventListener` hands back. Detaching through the subscription
@@ -54,9 +115,13 @@ interface TtsSubscription {
   remove?(): void;
 }
 
-// SAFETY: the library declares this as returning void while returning
-// `this.addListener(...)`. The declaration is what is wrong, not the runtime.
-const addTtsListener = Tts.addEventListener as <T extends TtsEvents>(
+// Called THROUGH `Tts`, never as a detached reference: addEventListener is a
+// method that reads `this`, and the unbound form threw "undefined is not a
+// function" on device after every Tts.speak() — the sentence was spoken, but
+// the promise tracking it rejected, so nothing downstream knew audio played.
+// SAFETY: the library's types return void, the runtime returns the
+// EmitterSubscription that addListener hands back.
+const addTtsListener = Tts.addEventListener.bind(Tts) as <T extends TtsEvents>(
   type: T,
   handler: TtsEventHandler<T>,
 ) => TtsSubscription;
@@ -75,11 +140,17 @@ export type SpeakOutcome = 'spoken' | 'no-voice' | 'error' | 'skipped';
 
 class NativeTTSService {
   private initialized = false;
-  private voicesByLang = new Map<string, CachedVoice>();
+  /** Everything the engine reported at init. Chosen from per request, since
+   *  which voice is best depends on the locale asked for. */
+  private voices: readonly InstalledVoice[] = [];
   private currentLang: string | null = null;
-  /** Base languages for which every voice lookup + locale fallback failed —
-   *  cached so we don't retry the whole ladder on every chunk. */
-  private unavailableLangs = new Set<string>();
+  /** Base languages for which every voice lookup + locale fallback failed,
+   *  and when — cached so we don't retry the whole ladder on every chunk.
+   *  The verdict expires (VOICE_RECHECK_MS): the fix for a missing voice is
+   *  to install one in Android's settings, and a verdict kept for the life
+   *  of the process would go on saying "no voice" after the owner had done
+   *  exactly what the notice asked. */
+  private unavailableLangs = new Map<string, number>();
   private cancelAllPending: Set<() => void> = new Set();
   /** When each base language was last primed with the silent warmup. */
   private warmedAt = new Map<string, number>();
@@ -118,14 +189,7 @@ class NativeTTSService {
 
   private async cacheVoices(): Promise<void> {
     try {
-      const voices = await Tts.voices();
-      for (const v of voices) {
-        if (v.notInstalled) continue;
-        const lang = baseLanguage(v.language);
-        if (!this.voicesByLang.has(lang)) {
-          this.voicesByLang.set(lang, { id: v.id, language: v.language });
-        }
-      }
+      this.voices = await Tts.voices();
     } catch {
       /* voices() not available — fall back to setDefaultLanguage path */
     }
@@ -142,11 +206,16 @@ class NativeTTSService {
   private async applyLanguageNow(language: string): Promise<boolean> {
     const baseLang = baseLanguage(language);
     if (this.currentLang === baseLang) return true;
-    if (this.unavailableLangs.has(baseLang)) return false;
-    const cached = this.voicesByLang.get(baseLang);
-    if (cached) {
+    if (this.knownUnavailable(baseLang)) return false;
+    if (this.unavailableLangs.delete(baseLang)) {
+      // Asking again after a "no voice" verdict: the list read at init is
+      // the one thing that can have changed, so read it again first.
+      await this.cacheVoices();
+    }
+    const voice = pickVoice(this.voices, language);
+    if (voice) {
       try {
-        await Tts.setDefaultVoice(cached.id);
+        await Tts.setDefaultVoice(voice.id);
         this.currentLang = baseLang;
         return true;
       } catch {
@@ -164,7 +233,7 @@ class NativeTTSService {
         this.currentLang = baseLang;
         return true;
       } catch {
-        this.unavailableLangs.add(baseLang);
+        this.unavailableLangs.set(baseLang, Date.now());
         return false;
       }
     }
@@ -173,7 +242,14 @@ class NativeTTSService {
   /** Whether a voice for `language` is known to be unavailable. Only
    *  meaningful after an applyLanguage attempt (speakChunk/prewarm). */
   hasVoiceFor(language: string): boolean {
-    return !this.unavailableLangs.has(baseLanguage(language));
+    return !this.knownUnavailable(baseLanguage(language));
+  }
+
+  /** Whether a "no voice" verdict for `baseLang` is still fresh enough to
+   *  act on without asking the engine again. */
+  private knownUnavailable(baseLang: string): boolean {
+    const checkedAt = this.unavailableLangs.get(baseLang);
+    return checkedAt !== undefined && Date.now() - checkedAt < VOICE_RECHECK_MS;
   }
 
   /**

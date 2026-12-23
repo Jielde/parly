@@ -1,6 +1,7 @@
 import {
   ConversationOrchestrator,
   type AudioCapture,
+  type OrchestratorConfig,
   type VoxtralLike,
   type TranslatorLike,
   type TTSLike,
@@ -10,6 +11,10 @@ import {
 import { useConversationStore } from '../../../store/conversationStore';
 import { getAudioLevel, resetAudioLevel } from '../../audio/audioLevelBus';
 import { log } from '../../log/logStore';
+import {
+  DEFAULT_VOXTRAL_REALTIME_MODEL,
+  VOXTRAL_REALTIME_LEGACY,
+} from '../../stt/VoxtralRealtimeClient';
 
 /** One 512-sample VAD frame of a sine at `amplitude` (0..1), base64 PCM16. */
 function pcmFrame(amplitude: number): string {
@@ -413,6 +418,54 @@ describe('ConversationOrchestrator (PTT)', () => {
     expect(state.notices.person_a).toBeNull();
   });
 
+  it('cancelTurn stays quiet when the aborted translation reports the abort', async () => {
+    const m = makeMocks();
+    // Like the real translator: an aborted stream answers on onError, at
+    // once, while cancelTurn is still waiting for the microphone to stop.
+    m.translator.translateStream.mockImplementation(
+      (args) =>
+        new Promise<void>((resolve) => {
+          args.onDelta?.('Hello wor');
+          args.signal?.addEventListener('abort', () => {
+            args.onError(new Error('Translation cancelled'));
+            resolve();
+          });
+        }),
+    );
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest' });
+
+    const turnPromise = o.beginTurn({ speakerId: 'person_a', sourceLang: 'es', targetLang: 'en' });
+    await Promise.resolve();
+    await Promise.resolve();
+    m.fireVoxtralFinal('hola mundo');
+    await Promise.resolve();
+    expect(useConversationStore.getState().turns[0].stage).toBe('translating');
+
+    await o.cancelTurn();
+    await turnPromise;
+
+    expect(o.getState()).toBe('idle');
+    const state = useConversationStore.getState();
+    expect(state.turns[0].stage).toBe('done');
+    expect(state.turns[0].translatedText).toBe('Hello wor');
+    // Stopped, not failed: no error mark, and the text is not flagged as cut.
+    expect(state.errorMark).toBeNull();
+    expect(state.turns[0].translationIncomplete).toBeUndefined();
+    expect(state.notices.person_a).toBeNull();
+
+    // The guard belongs to that turn only: the next failure is still one.
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onError(new Error('HTTP 500: service error'));
+    });
+    const next = o.beginTurn({ speakerId: 'person_a', sourceLang: 'es', targetLang: 'en' });
+    await Promise.resolve();
+    await Promise.resolve();
+    m.fireVoxtralFinal('otra vez');
+    await next;
+    expect(useConversationStore.getState().turns[1].stage).toBe('error');
+  });
+
   it('surfaces a speaker-side notice when the turn fails (humanized, keyed)', async () => {
     const m = makeMocks();
     const o = new ConversationOrchestrator(m);
@@ -429,10 +482,102 @@ describe('ConversationOrchestrator (PTT)', () => {
     await turnPromise;
 
     const state = useConversationStore.getState();
-    // Notice lands on the SPEAKER's half (person_a spoke), as a key — the UI
-    // renders it in the speaker's language; raw text stays in the log.
-    expect(state.notices.person_a).toEqual({ key: 'keyInvalid', kind: 'error' });
+    // The owner spoke and the key is the owner's to fix: the notice lands on
+    // their half as a key — the UI renders it in their language; raw text
+    // stays in the log — with the action the UI can offer beside it.
+    expect(state.notices.person_a).toEqual({
+      key: 'keyInvalid',
+      kind: 'error',
+      action: 'parlySettings',
+    });
     expect(state.notices.person_b).toBeNull();
+  });
+
+  it('sends a problem only the owner can fix to the owner, whoever spoke', async () => {
+    const m = makeMocks();
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest' });
+
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onError(new Error('HTTP 402: You need a subscription to access this API.'));
+    });
+
+    // The guest speaks; the account behind the phone has no credit.
+    const turnPromise = o.beginTurn({ speakerId: 'person_b', sourceLang: 'ja', targetLang: 'fr' });
+    await Promise.resolve();
+    await o.endTurn();
+    m.fireVoxtralFinal('こんにちは');
+    await turnPromise;
+
+    const state = useConversationStore.getState();
+    expect(state.notices.person_a).toEqual({
+      key: 'noApiAccess',
+      kind: 'error',
+      action: 'parlySettings',
+    });
+    // The guest is never told to open settings on a phone that is not theirs.
+    expect(state.notices.person_b).toEqual({ key: 'ownerAttention', kind: 'info' });
+    // The error mark belongs to the half that spoke, and only to it.
+    expect(state.errorMark).toEqual({ speakerId: 'person_b', turnId: state.turns[0].id });
+  });
+
+  it('keeps what the speaker said on a failed turn, and flags a translation cut short', async () => {
+    const m = makeMocks();
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest' });
+
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onDelta?.('Hello, I would');
+      args.onError(new Error('Translation request failed: TypeError: Network request failed'));
+    });
+
+    const turnPromise = o.beginTurn({ speakerId: 'person_a', sourceLang: 'es', targetLang: 'en' });
+    await Promise.resolve();
+    await o.endTurn();
+    m.fireVoxtralFinal('hola, quisiera una mesa para dos');
+    await turnPromise;
+
+    const state = useConversationStore.getState();
+    const turn = state.turns[0];
+    expect(turn.stage).toBe('error');
+    expect(turn.sourceText).toBe('hola, quisiera una mesa para dos');
+    expect(turn.translatedText).toBe('Hello, I would');
+    expect(turn.translationIncomplete).toBe(true);
+    // Pressing again is the fix, so this one stays with the speaker.
+    expect(state.notices.person_a).toEqual({ key: 'connectionDropped', kind: 'error' });
+    expect(state.notices.person_b).toBeNull();
+  });
+
+  it('the next turn from either person takes down the notices and the error mark', async () => {
+    const m = makeMocks();
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest' });
+
+    m.translator.translateStream.mockImplementationOnce(async (args) => {
+      args.onError(new Error('HTTP 503: Mistral service error.'));
+    });
+    const failed = o.beginTurn({ speakerId: 'person_a', sourceLang: 'es', targetLang: 'en' });
+    await Promise.resolve();
+    await o.endTurn();
+    m.fireVoxtralFinal('hola');
+    await failed;
+    expect(useConversationStore.getState().notices.person_a).not.toBeNull();
+    expect(useConversationStore.getState().errorMark).not.toBeNull();
+
+    // The OTHER person answers: the owner's old notice must not sit under it.
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onSentence('Hola.');
+      args.onDone('Hola.');
+    });
+    const next = o.beginTurn({ speakerId: 'person_b', sourceLang: 'en', targetLang: 'es' });
+    await Promise.resolve();
+    expect(useConversationStore.getState().notices.person_a).toBeNull();
+    expect(useConversationStore.getState().errorMark).toBeNull();
+    await o.endTurn();
+    m.fireVoxtralFinal('hello');
+    await next;
+    // The failed turn itself is still in the thread.
+    expect(useConversationStore.getState().turns[0].stage).toBe('error');
   });
 
   it('empty transcript sets a quiet didntCatch notice for the speaker', async () => {
@@ -513,7 +658,7 @@ describe('ConversationOrchestrator (PTT)', () => {
     await turnPromise;
   });
 
-  it('denied mic permission never starts a turn and notifies the speaker', async () => {
+  it('denied mic permission never starts a turn and tells the owner how to fix it', async () => {
     const m = makeMocks();
     m.audioCapture.hasPermission.mockResolvedValue(false);
     m.audioCapture.requestPermission.mockResolvedValue(false);
@@ -527,8 +672,54 @@ describe('ConversationOrchestrator (PTT)', () => {
     expect(useConversationStore.getState().notices.person_a).toEqual({
       key: 'micPermission',
       kind: 'info',
+      action: 'phoneSettings',
     });
+    expect(useConversationStore.getState().notices.person_b).toBeNull();
     expect(o.getState()).toBe('idle');
+  });
+
+  it('a guest pressing without mic permission is not sent to the phone\'s settings', async () => {
+    const m = makeMocks();
+    m.audioCapture.hasPermission.mockResolvedValue(false);
+    m.audioCapture.requestPermission.mockResolvedValue(false);
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest' });
+
+    await o.beginTurn({ speakerId: 'person_b', sourceLang: 'en', targetLang: 'es' });
+
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a).toEqual({
+      key: 'micPermission',
+      kind: 'info',
+      action: 'phoneSettings',
+    });
+    expect(notices.person_b).toEqual({ key: 'ownerAttention', kind: 'info' });
+  });
+
+  it('tells the owner which voice to install, and the listening guest why it is quiet', async () => {
+    const m = makeMocks();
+    m.tts.speakChunk.mockResolvedValue('no-voice');
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest' });
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onSentence('こんにちは。');
+      args.onDone('こんにちは。');
+    });
+
+    const turnPromise = o.beginTurn({ speakerId: 'person_a', sourceLang: 'fr', targetLang: 'ja' });
+    await Promise.resolve();
+    await o.endTurn();
+    m.fireVoxtralFinal('bonjour');
+    await turnPromise;
+
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a).toEqual({
+      key: 'noVoiceOwner',
+      kind: 'info',
+      action: 'ttsSettings',
+      lang: 'ja',
+    });
+    expect(notices.person_b).toEqual({ key: 'noVoice', kind: 'info', lang: 'ja' });
   });
 
   it('streams translation deltas into translatedText before any sentence completes', async () => {
@@ -608,7 +799,7 @@ describe('ConversationOrchestrator (hands-free)', () => {
     expect(o.isHandsFreeActive()).toBe(true);
   });
 
-  it('denied mic permission never enables HF and notifies both halves', async () => {
+  it('denied mic permission never enables HF and says so on both halves', async () => {
     const { m, o } = makeHfOrchestrator();
     m.audioCapture.hasPermission.mockResolvedValue(false);
     m.audioCapture.requestPermission.mockResolvedValue(false);
@@ -623,11 +814,227 @@ describe('ConversationOrchestrator (hands-free)', () => {
     expect(useConversationStore.getState().notices.person_a).toEqual({
       key: 'micPermission',
       kind: 'info',
+      action: 'phoneSettings',
     });
+    // Nobody spoke, so the guest is told too — but not to change settings.
     expect(useConversationStore.getState().notices.person_b).toEqual({
-      key: 'micPermission',
+      key: 'ownerAttention',
       kind: 'info',
     });
+  });
+
+  it('does not stay in hands-free when the session cannot open, and says so', async () => {
+    const { m, o } = makeHfOrchestrator();
+    m.voxtral.start.mockRejectedValueOnce(
+      new Error('Voxtral handshake failed: WebSocket closed before session.created (code=1006)'),
+    );
+
+    await o.enableHandsFree('es', 'en');
+
+    expect(o.isHandsFreeActive()).toBe(false);
+    expect(useConversationStore.getState().mode).toBe('ptt');
+    // The VAD was never armed against a session that does not exist.
+    expect(m.vad.subscribe).not.toHaveBeenCalled();
+    expect(m.audioCapture.stopStreaming).toHaveBeenCalled();
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a).toEqual({ key: 'hfStopped', kind: 'error' });
+    expect(notices.person_b).toEqual({ key: 'hfStopped', kind: 'error' });
+  });
+
+  it('names the real cause to the owner when hands-free cannot start for lack of credit', async () => {
+    const { m, o } = makeHfOrchestrator();
+    m.voxtral.start.mockRejectedValueOnce(
+      new Error('WebSocket error: message="Expected HTTP 101 response but was \'402 Payment Required\'"'),
+    );
+
+    await o.enableHandsFree('es', 'en');
+
+    expect(useConversationStore.getState().mode).toBe('ptt');
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a).toEqual({
+      key: 'noApiAccess',
+      kind: 'error',
+      action: 'parlySettings',
+    });
+    expect(notices.person_b).toEqual({ key: 'ownerAttention', kind: 'info' });
+  });
+
+  it('says on both halves that listening is paused offline, and takes it down on resume', async () => {
+    const { m, o } = makeHfOrchestrator();
+    await enableHf(m, o);
+
+    await o.pauseHandsFree();
+    const paused = useConversationStore.getState().notices;
+    expect(paused.person_a).toEqual({ key: 'hfPaused', kind: 'info' });
+    expect(paused.person_b).toEqual({ key: 'hfPaused', kind: 'info' });
+
+    await o.resumeHandsFree();
+    const resumed = useConversationStore.getState().notices;
+    expect(resumed.person_a).toBeNull();
+    expect(resumed.person_b).toBeNull();
+    expect(o.isHandsFreePaused()).toBe(false);
+    await o.disableHandsFree();
+  });
+
+  it('drops hands-free out loud when the microphone will not restart after an outage', async () => {
+    const { m, o } = makeHfOrchestrator();
+    await enableHf(m, o);
+    await o.pauseHandsFree();
+
+    m.audioCapture.startStreaming.mockImplementationOnce(() => {
+      throw new Error('AudioRecord init failed');
+    });
+    await o.resumeHandsFree();
+
+    // Never "resumed" over a dead microphone: the mode is honest again.
+    expect(o.isHandsFreeActive()).toBe(false);
+    expect(o.isHandsFreePaused()).toBe(false);
+    expect(useConversationStore.getState().mode).toBe('ptt');
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a?.kind).toBe('error');
+    expect(notices.person_b?.kind).toBe('error');
+  });
+
+  it('waits out an outage instead of reconnecting into it, then reconnects on resume', async () => {
+    const { m, o } = makeHfOrchestrator();
+    await enableHf(m, o);
+    await o.pauseHandsFree();
+
+    // The socket dies with the network. Reconnecting now could only fail,
+    // and failing would switch hands-free off.
+    m.fireVoxtralError('WebSocket closed unexpectedly (code=1006)');
+    await new Promise<void>((r) => setTimeout(r, 600));
+    expect(m.voxtral.start).toHaveBeenCalledTimes(1);
+    expect(o.isHandsFreeActive()).toBe(true);
+
+    await o.resumeHandsFree();
+    expect(m.voxtral.start).toHaveBeenCalledTimes(2);
+    expect(o.isHandsFreeActive()).toBe(true);
+    expect(m.vad.setActive).toHaveBeenLastCalledWith(true);
+    await o.disableHandsFree();
+  });
+
+  it('waits out a second outage on the reconnected session too', async () => {
+    const { m, o } = makeHfOrchestrator();
+    await enableHf(m, o);
+
+    // First outage: pause, the socket dies, resume reconnects.
+    await o.pauseHandsFree();
+    m.fireVoxtralError('WebSocket closed unexpectedly (code=1006)');
+    await o.resumeHandsFree();
+    expect(m.voxtral.start).toHaveBeenCalledTimes(2);
+
+    // Second outage, now on the session the reconnect opened.
+    await o.pauseHandsFree();
+    m.fireVoxtralError('WebSocket closed unexpectedly (code=1006)');
+    await new Promise<void>((r) => setTimeout(r, 600));
+    expect(o.isHandsFreeActive()).toBe(true);
+    expect(useConversationStore.getState().notices.person_a?.key).toBe('hfPaused');
+
+    await o.resumeHandsFree();
+    expect(m.voxtral.start).toHaveBeenCalledTimes(3);
+    expect(o.isHandsFreeActive()).toBe(true);
+    expect(useConversationStore.getState().mode).toBe('hf');
+    await o.disableHandsFree();
+  });
+
+  it('gives up on a session that keeps dying without hearing anything, and says so', async () => {
+    const { m, o } = makeHfOrchestrator();
+    await enableHf(m, o);
+
+    // Three reconnects are tried; the fourth death in a row ends it.
+    for (let i = 0; i < 3; i++) {
+      m.fireVoxtralError('WebSocket closed unexpectedly (code=1006)');
+      await new Promise<void>((r) => setTimeout(r, 600));
+      expect(o.isHandsFreeActive()).toBe(true);
+    }
+    expect(m.voxtral.start).toHaveBeenCalledTimes(4);
+    m.fireVoxtralError('WebSocket closed unexpectedly (code=1006)');
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    expect(o.isHandsFreeActive()).toBe(false);
+    expect(m.voxtral.start).toHaveBeenCalledTimes(4);
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a).toEqual({ key: 'hfStopped', kind: 'error' });
+    expect(notices.person_b).toEqual({ key: 'hfStopped', kind: 'error' });
+  });
+
+  it('keeps the paused notice when a turn in flight fails during the outage', async () => {
+    const { m, o } = makeHfOrchestrator();
+    const pending: { fail: (() => void) | null } = { fail: null };
+    m.translator.translateStream.mockImplementation(
+      (args) =>
+        new Promise<void>((resolve) => {
+          pending.fail = () => {
+            args.onError(new Error('Translation request failed: TypeError: Network request failed'));
+            resolve();
+          };
+        }),
+    );
+    await enableHf(m, o);
+
+    m.fireVadStart();
+    m.fireVadEnd();
+    await Promise.resolve();
+    // Long enough for the words themselves to settle the direction, so the
+    // turn is in the thread while its translation is still arriving.
+    m.resolveFlush('Buenos días, ¿qué tal estás?', 'es');
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    await o.pauseHandsFree();
+    expect(pending.fail).not.toBeNull();
+    pending.fail?.();
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    const { notices, turns } = useConversationStore.getState();
+    expect(turns[0]?.stage).toBe('error');
+    // Not "please say it again", into a microphone that is paused.
+    expect(notices.person_a).toEqual({ key: 'hfPaused', kind: 'info' });
+    expect(notices.person_b).toEqual({ key: 'hfPaused', kind: 'info' });
+    await o.disableHandsFree();
+  });
+
+  it('says something on both halves when hands-free is refused outright', async () => {
+    const m = makeMocks();
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest' });
+    const turn = o.beginTurn({ speakerId: 'person_a', sourceLang: 'es', targetLang: 'en' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await expect(o.enableHandsFree('es', 'en')).rejects.toThrow(/active PTT turn/);
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a).toEqual({ key: 'generic', kind: 'error' });
+    expect(notices.person_b).toEqual({ key: 'generic', kind: 'error' });
+
+    await o.cancelTurn();
+    await turn;
+  });
+
+  it('a failed hands-free turn stays an error turn and words its notice for hands-free', async () => {
+    const { m, o } = makeHfOrchestrator();
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onDelta?.('Hello wor');
+      args.onError(new Error('Translation request failed: TypeError: Network request failed'));
+    });
+    await enableHf(m, o);
+
+    m.fireVadStart();
+    m.fireVadEnd();
+    await Promise.resolve();
+    m.resolveFlush('hola mundo', 'es');
+    await new Promise<void>(r => setTimeout(r, 50));
+
+    const state = useConversationStore.getState();
+    const turn = state.turns.find(t => t.sourceText === 'hola mundo');
+    // It used to be put back to 'done' on the way out.
+    expect(turn?.stage).toBe('error');
+    expect(turn?.translationIncomplete).toBe(true);
+    expect(state.errorMark?.speakerId).toBe('person_a');
+    // No "press and hold" in a mode where nobody holds anything.
+    expect(state.notices.person_a).toEqual({ key: 'connectionDroppedHf', kind: 'error' });
+    expect(state.notices.person_b).toBeNull();
+    await o.disableHandsFree();
   });
 
   it('grant-on-request proceeds into hands-free', async () => {
@@ -691,7 +1098,54 @@ describe('ConversationOrchestrator (hands-free)', () => {
     expect(hfTurn?.targetLang).toBe('es');
   });
 
-  it('discards utterance when lang is not in pair', async () => {
+  it('ignores an audio tag from outside the pair instead of dropping the utterance on its word', async () => {
+    const { m, o } = makeHfOrchestrator();
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onSentence('Great.');
+      args.onDone('Great.');
+    });
+    await enableHf(m, o);
+
+    m.fireVadStart();
+    m.fireVadEnd();
+
+    await Promise.resolve();
+    // Too short for the lexicon to place, and tagged Catalan — which is not in
+    // the es/en pair, and is what the tagger says about Spanish when it slips.
+    // The tag is no evidence, so this is routed exactly as if it had none.
+    m.resolveFlush('Genial.', 'ca');
+    await new Promise<void>(r => setTimeout(r, 50));
+
+    const turn = useConversationStore.getState().turns.at(-1);
+    expect(turn?.sourceText).toBe('Genial.');
+    expect(turn?.speakerId).toBe('person_a');
+    expect(turn?.sourceLang).toBe('es');
+    expect(useConversationStore.getState().hfUnroutedSpeaker).toBeNull();
+    expect(m.ttsCalls).toEqual([{ text: 'Great.', language: 'en' }]);
+  });
+
+  it('never takes an out-of-pair tag as a language to translate from', async () => {
+    const { m, o } = makeHfOrchestrator();
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onSentence('ok');
+      args.onDone('ok');
+    });
+    await enableHf(m, o);
+
+    m.fireVadStart();
+    m.fireVadEnd();
+    await Promise.resolve();
+    m.resolveFlush('Buongiorno', 'it');
+    await new Promise<void>(r => setTimeout(r, 50));
+
+    for (const call of m.translator.translateStream.mock.calls) {
+      expect(['es', 'en']).toContain(call[0].sourceLang);
+      expect(['es', 'en']).toContain(call[0].targetLang);
+    }
+    expect(m.translator.translateStream).toHaveBeenCalled();
+  });
+
+  it('discards an utterance written in a script neither speaker uses, whatever the tag says', async () => {
     const { m, o } = makeHfOrchestrator();
     await enableHf(m, o);
 
@@ -699,14 +1153,89 @@ describe('ConversationOrchestrator (hands-free)', () => {
     m.fireVadEnd();
 
     await Promise.resolve();
-    // Flush with Italian — not in es/en pair
-    m.resolveFlush('Buongiorno', 'it');
+    // Tagged as one of the pair, and plainly not written in it.
+    m.resolveFlush('Привет, как дела?', 'es');
     await new Promise<void>(r => setTimeout(r, 50));
 
     const turns = useConversationStore.getState().turns;
     expect(turns).toHaveLength(0);
     expect(useConversationStore.getState().hfUnroutedSpeaker).not.toBeNull();
     expect(m.translator.translateStream).not.toHaveBeenCalled();
+
+    // Nobody can say whose words those were, so both halves get the
+    // sentence — and it is still there long after the old 600 ms blink.
+    await new Promise<void>(r => setTimeout(r, 700));
+    const state = useConversationStore.getState();
+    expect(state.notices.person_a).toEqual({ key: 'didntCatchHf', kind: 'info' });
+    expect(state.notices.person_b).toEqual({ key: 'didntCatchHf', kind: 'info' });
+    expect(state.hfUnroutedSpeaker).not.toBeNull();
+    // It holds nothing up: the machine is listening for the next utterance.
+    expect(o.getHfState()).toBe('hf-idle');
+    await o.disableHandsFree();
+    expect(useConversationStore.getState().hfUnroutedSpeaker).toBeNull();
+    expect(useConversationStore.getState().notices.person_a).toBeNull();
+  });
+
+  it('does not discard a Latin transcript between two languages that do not write in Latin', async () => {
+    const { m, o } = makeHfOrchestrator();
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onSentence('유튜브.');
+      args.onDone('유튜브.');
+    });
+    await o.enableHandsFree('ja', 'ko');
+
+    m.fireVadStart();
+    m.fireVadEnd();
+    await Promise.resolve();
+    // A brand name, transcribed in Latin whoever said it. No tag.
+    m.resolveFlush('YouTube');
+    await new Promise<void>(r => setTimeout(r, 50));
+
+    const turn = useConversationStore.getState().turns.at(-1);
+    expect(turn?.sourceText).toBe('YouTube');
+    expect(['ja', 'ko']).toContain(turn?.sourceLang);
+    expect(m.translator.translateStream).toHaveBeenCalled();
+  });
+
+  it('still discards a third script between two languages that do not write in Latin', async () => {
+    const { m, o } = makeHfOrchestrator();
+    await o.enableHandsFree('ja', 'ko');
+
+    m.fireVadStart();
+    m.fireVadEnd();
+    await Promise.resolve();
+    m.resolveFlush('Привет, как дела?', 'ja');
+    await new Promise<void>(r => setTimeout(r, 50));
+
+    expect(useConversationStore.getState().turns).toHaveLength(0);
+    expect(m.translator.translateStream).not.toHaveBeenCalled();
+  });
+
+  it('lets an in-pair tag decide when the transcript cannot, and checks it before speaking', async () => {
+    const { m, o } = makeHfOrchestrator();
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onSentence('Madrid, tomorrow.');
+      args.onDone('Madrid, tomorrow.');
+    });
+    await enableHf(m, o);
+
+    // Somebody has already spoken as person_a, so blind alternation would
+    // hand this one to person_b. The tag says otherwise.
+    useConversationStore.getState().startTurn({
+      id: 'earlier', speakerId: 'person_a', sourceLang: 'es', targetLang: 'en',
+      sourceText: 'x', translatedText: 'y', stage: 'done', startedAt: 0,
+    });
+
+    m.fireVadStart();
+    m.fireVadEnd();
+    await Promise.resolve();
+    m.resolveFlush('Madrid Barcelona', 'es-ES');
+    await new Promise<void>(r => setTimeout(r, 50));
+
+    const turn = useConversationStore.getState().turns.at(-1);
+    expect(turn?.sourceText).toBe('Madrid Barcelona');
+    expect(turn?.speakerId).toBe('person_a');
+    expect(turn?.targetLang).toBe('en');
   });
 
   it('uses alternating fallback when no language tag', async () => {
@@ -1219,6 +1748,11 @@ describe('ConversationOrchestrator (hands-free)', () => {
 
     // HF flag is cleared.
     expect(o.isHandsFreeActive()).toBe(false);
+
+    // And both people are told why the discs just grew back.
+    const { notices } = useConversationStore.getState();
+    expect(notices.person_a).toEqual({ key: 'hfStopped', kind: 'error' });
+    expect(notices.person_b).toEqual({ key: 'hfStopped', kind: 'error' });
   });
 
   it('reconnect pauses VAD before the new Voxtral session opens (drains stale buffer)', async () => {
@@ -2216,5 +2750,235 @@ describe('ConversationOrchestrator (names and context)', () => {
       source: 'Buenos días, ¿qué tal estás?',
       translation: 'translated',
     });
+  });
+});
+
+// ── What the transcriber is told ─────────────────────────────────────────────
+//
+// The model, and the hints that go with it. All of it is optional on the
+// client's side — it drops what a model generation cannot take — so these pin
+// only what the orchestrator offers, never what reaches the wire.
+
+describe('ConversationOrchestrator (what the transcriber is told)', () => {
+  function make(config: Partial<OrchestratorConfig> = {}) {
+    const m = makeMocks();
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk-test', translationModel: 'mistral-small-latest', ...config });
+    return { m, o };
+  }
+
+  const startOptions = (m: ReturnType<typeof makeMocks>, call = 0) =>
+    m.voxtral.start.mock.calls[call][0];
+
+  it('defaults to the model the client itself defaults to', async () => {
+    const { m, o } = make();
+    const turn = o.beginTurn({ speakerId: 'person_a', sourceLang: 'fr', targetLang: 'ja' });
+    await new Promise<void>(r => setTimeout(r, 10));
+
+    expect(startOptions(m).model).toBe(DEFAULT_VOXTRAL_REALTIME_MODEL);
+    await o.cancelTurn();
+    await turn;
+  });
+
+  it('opens every kind of session on the model chosen in settings', async () => {
+    const { m, o } = make({ sttModel: VOXTRAL_REALTIME_LEGACY });
+
+    const turn = o.beginTurn({ speakerId: 'person_a', sourceLang: 'fr', targetLang: 'ja' });
+    await new Promise<void>(r => setTimeout(r, 10));
+    await o.cancelTurn();
+    await turn;
+    await o.enableHandsFree('fr', 'ja');
+    // A dead socket makes hands-free open a new one.
+    m.fireVoxtralError('socket closed');
+    await new Promise<void>(r => setTimeout(r, 600));
+
+    expect(m.voxtral.start).toHaveBeenCalledTimes(3);
+    expect(m.voxtral.start.mock.calls.map(c => c[0].model)).toEqual([
+      VOXTRAL_REALTIME_LEGACY,
+      VOXTRAL_REALTIME_LEGACY,
+      VOXTRAL_REALTIME_LEGACY,
+    ]);
+    await o.disableHandsFree();
+  });
+
+  it('tells a push-to-talk session the one language its speaker chose', async () => {
+    const { m, o } = make({ people: ['Cycy', 'Haruka'] });
+    const turn = o.beginTurn({ speakerId: 'person_b', sourceLang: 'ja', targetLang: 'fr' });
+    await new Promise<void>(r => setTimeout(r, 10));
+
+    expect(startOptions(m)).toEqual(
+      expect.objectContaining({
+        sessionMode: false,
+        languages: ['ja'],
+        contextBias: ['Cycy', 'Haruka'],
+      }),
+    );
+    await o.cancelTurn();
+    await turn;
+  });
+
+  it('tells a hands-free session both languages, and again when it reconnects', async () => {
+    const { m, o } = make({ people: ['Cycy'] });
+    await o.enableHandsFree('fr', 'ja');
+    m.fireVoxtralError('socket closed');
+    await new Promise<void>(r => setTimeout(r, 600));
+
+    expect(m.voxtral.start).toHaveBeenCalledTimes(2);
+    for (const call of [0, 1]) {
+      expect(startOptions(m, call)).toEqual(
+        expect.objectContaining({
+          sessionMode: true,
+          languages: ['fr', 'ja'],
+          contextBias: ['Cycy'],
+        }),
+      );
+    }
+    await o.disableHandsFree();
+  });
+
+  it('offers no name bias when there is no glossary', async () => {
+    const { m, o } = make();
+    await o.enableHandsFree('fr', 'ja');
+
+    expect(startOptions(m).contextBias ?? []).toEqual([]);
+    await o.disableHandsFree();
+  });
+});
+
+// ── Japanese ─────────────────────────────────────────────────────────────────
+//
+// Three places measured a transcript as if it were Spanish. Each is pinned
+// here through the turn it would have got wrong; the functions themselves are
+// in utteranceText.test.ts.
+
+describe('ConversationOrchestrator (Japanese)', () => {
+  function makeJa() {
+    const m = makeMocks();
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk-test', translationModel: 'mistral-small-latest' });
+    const streams: TranslateArgs[] = [];
+    m.translator.translateStream.mockImplementation(async (args: TranslateArgs) => {
+      streams.push(args);
+      args.onSentence(`[${args.sourceText}]`);
+      args.onDone(`[${args.sourceText}]`);
+    });
+    return { m, o, streams };
+  }
+
+  const settle = () => new Promise<void>(r => setTimeout(r, 200));
+  const tick = () => new Promise<void>(r => setTimeout(r, 30));
+  const turnDone = () => new Promise<void>(r => setTimeout(r, 400));
+
+  it('does not adopt a translation of a sentence that differs by a voicing mark', async () => {
+    const { m, o, streams } = makeJa();
+    await o.enableHandsFree('fr', 'ja');
+
+    m.fireVadStart();
+    // "I ate persimmons" — and one dakuten away, "I ate a brat".
+    m.fireVoxtralPartial('かきをたべました');
+    await settle();
+    m.fireVadPause();
+    await tick();
+    expect(streams.map(s => s.sourceText)).toEqual(['かきをたべました']);
+
+    m.resolveFlush('がきをたべました。', 'ja');
+    await turnDone();
+
+    // The guess was for other words; the turn sent its own request.
+    expect(streams.map(s => s.sourceText)).toEqual(['かきをたべました', 'がきをたべました。']);
+    expect(m.ttsCalls).toEqual([{ text: '[がきをたべました。]', language: 'fr' }]);
+  });
+
+  it('still adopts across the punctuation a final adds', async () => {
+    const { m, o, streams } = makeJa();
+    await o.enableHandsFree('fr', 'ja');
+
+    m.fireVadStart();
+    m.fireVoxtralPartial('はい そうです');
+    await settle();
+    m.fireVadPause();
+    await tick();
+
+    m.resolveFlush('はい、そうです。', 'ja');
+    await turnDone();
+
+    expect(streams).toHaveLength(1);
+    expect(useConversationStore.getState().turns.at(-1)?.sourceText).toBe('はい、そうです。');
+  });
+
+  it('joins two segments of one sentence without putting a space in it', async () => {
+    const { m, o } = makeJa();
+    await o.enableHandsFree('fr', 'ja');
+
+    m.fireVadStart();
+    m.fireVadPause();
+    await tick();
+    m.resolveFlush('明日は東京に', 'ja');
+    await tick();
+
+    m.fireVadResume();
+    m.fireVoxtralPartial('行きます');
+    await settle();
+    m.fireVadEnd();
+    await turnDone();
+
+    expect(useConversationStore.getState().turns.at(-1)?.sourceText).toBe('明日は東京に行きます');
+  });
+
+  it('translates a three-character answer ahead of its ending', async () => {
+    const { m, o, streams } = makeJa();
+    await o.enableHandsFree('fr', 'ja');
+
+    m.fireVadStart();
+    m.fireVoxtralPartial('はい。');
+    await settle();
+    m.fireVadPause();
+    await tick();
+
+    // In flight during the silence…
+    expect(streams.map(s => s.sourceText)).toEqual(['はい。']);
+    // …and the silence is still waited out: an answer this short ending the
+    // turn early is how the sentence that follows it gets lost.
+    expect(m.vad.endUtterance).not.toHaveBeenCalled();
+    expect(useConversationStore.getState().turns).toHaveLength(0);
+
+    m.fireVadEnd();
+    await turnDone();
+
+    expect(streams).toHaveLength(1);
+    const turn = useConversationStore.getState().turns.at(-1);
+    expect(turn?.sourceText).toBe('はい。');
+    expect(turn?.speakerId).toBe('person_b');
+    expect(m.ttsCalls).toEqual([{ text: '[はい。]', language: 'fr' }]);
+  });
+
+  it('still leaves a single stray kana to the server', async () => {
+    const { m, o, streams } = makeJa();
+    await o.enableHandsFree('fr', 'ja');
+
+    m.fireVadStart();
+    m.fireVoxtralPartial('あ');
+    await settle();
+    m.fireVadPause();
+    await tick();
+
+    expect(streams).toHaveLength(0);
+    await o.disableHandsFree();
+  });
+
+  it('shows no discard flash for words still being spoken', async () => {
+    const { m, o } = makeJa();
+    await o.enableHandsFree('fr', 'ja');
+
+    m.fireVadStart();
+    // Neither French nor Japanese, mid-utterance: nothing has been dropped
+    // yet, so nothing may say so.
+    m.fireVoxtralPartial('Привет, как дела');
+    await settle();
+    m.fireVadPause();
+    await tick();
+
+    expect(useConversationStore.getState().hfUnroutedSpeaker).toBeNull();
+    await o.disableHandsFree();
   });
 });

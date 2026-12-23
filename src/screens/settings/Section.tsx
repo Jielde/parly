@@ -3,6 +3,7 @@ import { StyleSheet, View } from 'react-native';
 import { Text, space } from '../../ui';
 
 interface SectionProps {
+  /** In ordinary case; the section sets it in small capitals. */
   readonly label: string;
   readonly children: React.ReactNode;
 }
@@ -10,8 +11,12 @@ interface SectionProps {
 export function Section({ label, children }: SectionProps): React.JSX.Element {
   return (
     <View style={styles.section}>
-      <Text variant="caption" tone="fgFaint" style={styles.sectionLabel}>
-        {label}
+      <Text
+        variant="caption"
+        tone="fgMuted"
+        accessibilityRole="header"
+        style={styles.sectionLabel}>
+        {label.toUpperCase()}
       </Text>
       <View>{children}</View>
     </View>

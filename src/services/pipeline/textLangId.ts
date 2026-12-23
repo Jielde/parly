@@ -123,7 +123,31 @@ const MIN_SCRIPTED_CHARS = 4;
  * `lang` must be a primary subtag ("fr", not "fr-CA").
  */
 export function writtenInScriptOf(text: string, lang: string): boolean {
-  const expected = scriptsFor(lang);
+  return writtenIn(text, scriptsFor(lang));
+}
+
+/**
+ * Is this transcript in a writing system nobody in a two-language
+ * conversation uses? The hands-free version of the question above, with one
+ * exception push-to-talk's does not need spelling out here: Latin.
+ *
+ * Latin is what brands and loanwords are transcribed in whatever the language
+ * being spoken — "YouTube", "Wi-Fi OK", "Google Maps" come back that way from
+ * a Japanese or a Korean speaker alike. Between two languages that do not
+ * write in Latin it is therefore no evidence of a stray voice, and such a
+ * transcript is left to be routed like any other the text cannot place. Any
+ * other foreign script — Cyrillic in a Spanish/English room — still is.
+ *
+ * `a` and `b` must be primary subtags.
+ */
+export function foreignToPair(text: string, a: string, b: string): boolean {
+  if (writtenInScriptOf(text, a) || writtenInScriptOf(text, b)) return false;
+  return !writtenIn(text, LATIN_ONLY);
+}
+
+const LATIN_ONLY: readonly Script[] = ['latin'];
+
+function writtenIn(text: string, expected: readonly Script[]): boolean {
   let total = 0;
   let matching = 0;
   for (const ch of text.normalize('NFC')) {

@@ -24,10 +24,13 @@ function renderWith(registry: Registry): ReactTestRenderer.ReactTestRenderer {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { FadeEdges } = require('../FadeEdges');
 
+  // The band heights are shared values; a mutable is one without a component.
+  const band = require('react-native-reanimated').makeMutable(18);
+
   let tree: ReactTestRenderer.ReactTestRenderer | undefined;
   ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
-      <FadeEdges height={18}>
+      <FadeEdges top={band} bottom={band}>
         <Text>history</Text>
       </FadeEdges>,
     );

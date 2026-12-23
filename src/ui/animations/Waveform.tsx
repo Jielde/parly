@@ -18,6 +18,7 @@ import Animated, {
   withRepeat,
   withTiming,
   Easing,
+  ReduceMotion,
 } from 'react-native-reanimated';
 
 interface WaveformProps {
@@ -65,10 +66,14 @@ function Bar({ index, total, active, color, maxHeight }: BarProps): React.JSX.El
       // Stagger phase so adjacent bars don't pulse in unison.
       const phaseOffsetMs = (index / total) * 280;
       v.value = withTiming(0, { duration: phaseOffsetMs });
+      // Exempt from the system's reduced-motion setting: moving bars are the
+      // "mic is open" signal, and held still they are five flat dashes.
       v.value = withRepeat(
         withTiming(1, { duration: 520 + (index % 3) * 90, easing: Easing.inOut(Easing.quad) }),
         -1,
         true,
+        undefined,
+        ReduceMotion.Never,
       );
     } else {
       cancelAnimation(v);

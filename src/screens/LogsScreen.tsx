@@ -1,10 +1,13 @@
-// LogsScreen — temporary diagnostic surface.
+// LogsScreen — the diagnostic log, reached from Settings > Advanced.
 //
 // Displays the in-memory log buffer (which mirrors the disk file). On every
-// new entry, auto-scrolls to the bottom. Provides Share + Clear actions so
-// the user can dump the trail to a chat, email, or notes app.
+// new entry, auto-scrolls to the bottom. Share is the point of the screen —
+// the owner sends the trail to whoever asked for it — so it is the one wide
+// button; erasing is the lesser action beside it, and asks before it acts.
 //
-// This screen is meant to be deleted once the production crash is solved.
+// The entries themselves are the app's raw record and stay as written (and in
+// mono: this is the one screen where characters need to line up). Everything
+// around them is in the app language.
 
 import React, { useEffect, useRef, useState } from 'react';
 import { ScrollView, Share, StyleSheet, View } from 'react-native';
@@ -16,13 +19,16 @@ import {
   subscribeLogs,
   type LogEntry,
 } from '../services/log/logStore';
+import { useUi } from '../i18n/ui';
 import type { RootStackParamList } from '../navigation/types';
 import { Button, Surface, Text, color, radius, space } from '../ui';
+import { ConfirmAction } from './settings/ConfirmAction';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Logs'>;
 
 export function LogsScreen(_props: Props): React.JSX.Element {
   const insets = useSafeAreaInsets();
+  const ui = useUi();
   const [entries, setEntries] = useState<readonly LogEntry[]>([]);
   const scrollRef = useRef<ScrollView | null>(null);
 
@@ -42,7 +48,7 @@ export function LogsScreen(_props: Props): React.JSX.Element {
   const onShare = async () => {
     try {
       await Share.share({
-        title: 'Parly logs',
+        title: ui.logs.shareTitle,
         message: exportLogsAsText(),
       });
     } catch {
@@ -60,12 +66,12 @@ export function LogsScreen(_props: Props): React.JSX.Element {
         ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}>
-        <Text variant="caption" tone="fgFaint" style={styles.eyebrow}>
-          PARLY  ·  DIAGNOSTICS  ·  {entries.length} entries
+        <Text variant="caption" tone="fgMuted" style={styles.eyebrow}>
+          {ui.logs.eyebrow(entries.length).toUpperCase()}
         </Text>
         {entries.length === 0 ? (
-          <Text variant="body" tone="fgFaint" style={styles.empty}>
-            No entries yet.
+          <Text variant="body" tone="fgMuted" style={styles.empty}>
+            {ui.logs.empty}
           </Text>
         ) : (
           <Surface style={styles.list}>
@@ -77,8 +83,15 @@ export function LogsScreen(_props: Props): React.JSX.Element {
       </ScrollView>
 
       <View style={[styles.bar, { paddingBottom: Math.max(insets.bottom, space.md) }]}>
-        <Button label="Share" variant="primary" onPress={onShare} style={styles.barCta} />
-        <Button label="Clear" variant="danger"  onPress={onClear} style={styles.barCta} />
+        <Button label={ui.logs.share} variant="primary" onPress={onShare} />
+        <ConfirmAction
+          label={ui.logs.clear}
+          question={ui.logs.clearQuestion}
+          detail={ui.logs.clearDetail}
+          confirmLabel={ui.logs.clearConfirm}
+          cancelLabel={ui.settings.cancel}
+          onConfirm={onClear}
+        />
       </View>
     </View>
   );
@@ -99,10 +112,10 @@ function LogRow({ entry, isLast }: LogRowProps): React.JSX.Element {
   return (
     <View style={[styles.row, !isLast && styles.rowDivider]}>
       <View style={styles.rowHead}>
-        <Text variant="mono" tone="fgGhost">
+        <Text variant="mono" tone="fgFaint">
           {time}  +{entry.relativeMs}ms
         </Text>
-        <Text variant="mono" tone={tone === 'error' ? 'error' : tone === 'warn' ? 'warn' : 'fgGhost'}>
+        <Text variant="mono" tone={tone === 'error' ? 'error' : tone === 'warn' ? 'warn' : 'fgFaint'}>
           {entry.level.toUpperCase()}
         </Text>
       </View>
@@ -170,15 +183,11 @@ const styles = StyleSheet.create({
     opacity: 0.75,
   },
   bar: {
-    flexDirection: 'row',
     paddingHorizontal: space.lg,
     paddingTop: space.sm,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: color.hairline,
     backgroundColor: color.bg,
-    gap: space.sm,
-  },
-  barCta: {
-    flex: 1,
+    gap: space.xs,
   },
 });

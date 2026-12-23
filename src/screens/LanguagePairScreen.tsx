@@ -1,20 +1,25 @@
 // LanguagePairScreen — first run / language re-pick.
 //
 // Visual: two huge typographic cards, swap rail between, primary CTA at
-// the bottom. Tapping a card opens a bottom-sheet picker grouped by script
-// family. Long-press a filled card to clear it.
+// the bottom. Tapping a card opens the bottom-sheet language picker.
+// Long-press a filled card to clear it.
+//
+// It is also the very first screen anyone sees, so it carries the app-language
+// selector: a small pill in the header showing the current language in its
+// own script, which opens the list of shipped languages.
 //
 // The cards are stacked so the user reads them top-down. The conversation
 // screen is the diplomatic / table-flat surface; this screen is single-user
 // setup and renders upright.
 
 import React, { useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useSettingsStore } from '../store/settingsStore';
 import { getLanguage } from '../app/languages';
 import { log } from '../services/log/logStore';
+import { useUi } from '../i18n/ui';
 import type { RootStackParamList } from '../navigation/types';
 import {
   Button,
@@ -27,6 +32,7 @@ import {
   haptics,
   space,
 } from '../ui';
+import { AppLanguageChips, AppLanguageTrigger } from './settings/AppLanguageSelector';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'LanguagePair'>;
 
@@ -34,6 +40,8 @@ type Slot = 'partner' | 'self';
 
 export function LanguagePairScreen({ navigation }: Props): React.JSX.Element {
   const insets = useSafeAreaInsets();
+  const ui = useUi();
+  const [choosingAppLanguage, setChoosingAppLanguage] = useState(false);
   const personA = useSettingsStore(s => s.personA);
   const personB = useSettingsStore(s => s.personB);
   const setPersonLanguage = useSettingsStore(s => s.setPersonLanguage);
@@ -80,6 +88,8 @@ export function LanguagePairScreen({ navigation }: Props): React.JSX.Element {
 
   const excludeForPicker =
     pickerSlot === 'partner' ? selfCode : pickerSlot === 'self' ? partnerCode : undefined;
+  const selectedForPicker =
+    pickerSlot === 'partner' ? partnerCode : pickerSlot === 'self' ? selfCode : undefined;
 
   return (
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -87,23 +97,48 @@ export function LanguagePairScreen({ navigation }: Props): React.JSX.Element {
           surface, so the setup screen lives in the same world. */}
       <DuskBackdrop />
 
+      {/* Header and cards scroll together when they do not fit: a long
+          headline (French, German), a large system font or the app-language
+          chips open can each ask for more than the screen has. When they do
+          fit, nothing moves and the cards sit centred as before. */}
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}>
       {/* Hairline header — editorial serif italic, peach + periwinkle dots
           flank the eyebrow as a tiny preview of the speaker palette. */}
       <View style={styles.header}>
         <View style={styles.headerInner}>
-          <View style={styles.eyebrowRow}>
-            <View style={[styles.eyebrowDot, { backgroundColor: color.accentB }]} />
-            <Text variant="caption" tone="fgGhost" style={styles.eyebrow}>
-              PARLY — DUSK
-            </Text>
-            <View style={[styles.eyebrowDot, { backgroundColor: color.accentA }]} />
+          <View style={styles.topRow}>
+            <View style={styles.eyebrowRow}>
+              <View style={[styles.eyebrowDot, { backgroundColor: color.accentB }]} />
+              <Text variant="caption" tone="fgGhost" style={styles.eyebrow}>
+                PARLY
+              </Text>
+              <View style={[styles.eyebrowDot, { backgroundColor: color.accentA }]} />
+            </View>
+            <AppLanguageTrigger
+              open={choosingAppLanguage}
+              onPress={() => setChoosingAppLanguage(v => !v)}
+            />
           </View>
-          <Text variant="serifHero" tone="fg" style={styles.headline}>
-            A live translator{'\n'}for two voices.
+          {choosingAppLanguage && (
+            <AppLanguageChips onChosen={() => setChoosingAppLanguage(false)} />
+          )}
+          {/* Two lines at most: a longer language shrinks a little instead
+              of taking a third line from the cards. */}
+          <Text
+            variant="serifHero"
+            tone="fg"
+            numberOfLines={2}
+            adjustsFontSizeToFit
+            minimumFontScale={0.8}
+            style={styles.headline}>
+            {ui.pair.headline}
           </Text>
-          <Text variant="serif" tone="fgFaint" style={styles.subhead}>
-            Pick one for each speaker. You can swap or change them during
-            the conversation.
+          <Text variant="serif" tone="fgMuted" style={styles.subhead}>
+            {ui.pair.subhead}
           </Text>
         </View>
       </View>
@@ -117,7 +152,7 @@ export function LanguagePairScreen({ navigation }: Props): React.JSX.Element {
           onPress={() => openPicker('partner')}
           onClear={partnerLang ? clearPartner : undefined}
         />
-        <SwapButton disabled={!bothFilled} onPress={swap} />
+        <SwapButton disabled={!bothFilled} onPress={swap} accessibilityLabel={ui.pair.swap} />
         <LanguageCard
           role="self"
           language={selfLang}
@@ -126,11 +161,12 @@ export function LanguagePairScreen({ navigation }: Props): React.JSX.Element {
           onClear={selfLang ? clearSelf : undefined}
         />
       </View>
+      </ScrollView>
 
       {/* Footer */}
       <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, space.md) }]}>
         <Button
-          label="Start"
+          label={ui.pair.start}
           onPress={onStart}
           disabled={!bothFilled}
           style={styles.cta}
@@ -138,9 +174,10 @@ export function LanguagePairScreen({ navigation }: Props): React.JSX.Element {
         <Pressable
           onPress={() => navigation.navigate('Settings')}
           accessibilityRole="button"
-          accessibilityLabel="Open settings">
-          <Text variant="serif" tone="fgFaint" style={styles.settingsLink}>
-            settings
+          accessibilityLabel={ui.pair.openSettings}
+          style={styles.settingsHit}>
+          <Text variant="serif" tone="fgMuted">
+            {ui.pair.settings}
           </Text>
         </Pressable>
       </View>
@@ -148,6 +185,8 @@ export function LanguagePairScreen({ navigation }: Props): React.JSX.Element {
       <LanguagePickerSheet
         visible={pickerSlot !== null}
         excludeCode={excludeForPicker}
+        selectedCode={selectedForPicker}
+        suggestedCodes={[selfCode, partnerCode]}
         onSelect={onPick}
         onClose={closePicker}
       />
@@ -166,10 +205,18 @@ const styles = StyleSheet.create({
     paddingBottom: space.xl,
   },
   headerInner: {},
+  // Eyebrow on the left, app-language pill on the right. The pill's 48 pt
+  // touch box sets the row's height; the eyebrow used to sit 16 pt above the
+  // headline, and the rest of that gap is now the row's own slack.
+  topRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: -space.md,
+  },
   eyebrowRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: space.md,
   },
   eyebrowDot: {
     width: 5,
@@ -189,10 +236,19 @@ const styles = StyleSheet.create({
     paddingRight: space.xl,
     lineHeight: 20,
   },
-  cards: {
+  scroll: {
     flex: 1,
+  },
+  // At least as tall as the space between the status bar and the footer, so
+  // the cards block can centre itself in what the header leaves.
+  scrollContent: {
+    flexGrow: 1,
+  },
+  cards: {
+    flexGrow: 1,
     paddingHorizontal: space.xl,
     paddingTop: space.md,
+    paddingBottom: space.md,
     justifyContent: 'center',
   },
   footer: {
@@ -206,7 +262,12 @@ const styles = StyleSheet.create({
     marginBottom: space.md,
     borderRadius: 16,
   },
-  settingsLink: {
-    paddingVertical: space.xs,
+  // A word, with a finger-sized box around it.
+  settingsHit: {
+    minHeight: 48,
+    minWidth: 48,
+    paddingHorizontal: space.md,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

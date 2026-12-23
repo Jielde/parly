@@ -31,6 +31,8 @@ export function createMistralProbe(): ProbeFn {
           signal: controller.signal,
         });
         // 2xx = reachable + authed. 401/403 = reachable, bad key (adapter will surface).
+        // 402 = reachable, billing blocks the account — same: saying "offline"
+        // to someone whose plan has no API usage would send them to the router.
         // 5xx = reachable but backend sick → treat as offline so auto mode bails out.
         return res.status < 500;
       }

@@ -2,6 +2,7 @@ import React from 'react';
 import { StyleSheet, View } from 'react-native';
 import { stringsFor } from '../../i18n/strings';
 import { Text, color } from '../../ui';
+import { CHROME_MAX_FONT_SCALE } from './halfLayout';
 
 interface NetworkPillProps {
   readonly state: 'unknown' | 'online' | 'offline';
@@ -32,7 +33,13 @@ export function NetworkPill({ state, lang }: NetworkPillProps): React.JSX.Elemen
       </View>
       {/* fgMuted, not fgFaint: connection state is operational reading
           matter at ~50 cm, not decoration. */}
-      <Text variant="serif" tone="fgMuted" style={styles.label}>{label}</Text>
+      <Text
+        variant="serif"
+        tone="fgMuted"
+        maxFontSizeMultiplier={CHROME_MAX_FONT_SCALE}
+        style={styles.label}>
+        {label}
+      </Text>
     </View>
   );
 }

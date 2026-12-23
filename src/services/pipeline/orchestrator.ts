@@ -1,6 +1,7 @@
 // Lazy singleton wiring for the v4 pipeline. Created on first access,
-// reused across the app lifetime. The orchestrator reads the API key +
-// translation model from settings every turn via configure().
+// reused across the app lifetime. The orchestrator reads the API key and the
+// translation and transcription models from settings every turn via
+// configure().
 
 import { ConversationOrchestrator } from './ConversationOrchestrator';
 import { audioCaptureService } from '../audio/AudioCaptureService';
@@ -9,6 +10,9 @@ import { nativeTTSService } from '../tts/NativeTTSService';
 import { VoxtralRealtimeClient } from '../stt/VoxtralRealtimeClient';
 import { SileroVadService } from '../vad/SileroVadService';
 import { HANDS_FREE_ENABLED } from '../../app/featureFlags';
+import { clearOfflineNoticeOnReconnect } from './notices';
+import { useConversationStore } from '../../store/conversationStore';
+import { useNetworkStore } from '../../store/networkStore';
 
 // Silence the VAD must observe after speech before firing speech_end (ms).
 // Dead air on the front of EVERY response, so it is the single biggest
@@ -32,6 +36,10 @@ const HF_SILENCE_HANGOVER_MS = 600;
 // the transcript arriving should be what ends the turn, not this timer. A
 // speaker who resumes cancels everything the hint started.
 // Must stay below HF_SILENCE_HANGOVER_MS.
+//
+// Both values were chosen from on-device measurements of the 2602 generation.
+// Voxtral Realtime 3.x has not been measured, so they are carried over as
+// they are; retune from `hf_turn` telemetry, not from here.
 const HF_PAUSE_HINT_MS = 280;
 
 let instance: ConversationOrchestrator | null = null;
@@ -50,6 +58,8 @@ export function getOrchestrator(): ConversationOrchestrator {
           })
         : undefined,
     });
+    // For the life of the app, like the orchestrator itself.
+    clearOfflineNoticeOnReconnect(useNetworkStore, useConversationStore);
   }
   return instance;
 }

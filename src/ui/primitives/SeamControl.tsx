@@ -51,6 +51,8 @@ import Animated, {
   withSpring,
   withSequence,
   withTiming,
+  ReduceMotion,
+  useReducedMotion,
   type SharedValue,
 } from 'react-native-reanimated';
 import Svg, { Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
@@ -75,6 +77,10 @@ interface SeamControlProps {
    */
   readonly hintTop?: string | null;
   readonly hintBottom?: string | null;
+  /** The control's name for a screen reader, in the owner's language. */
+  readonly accessibilityLabel: string;
+  /** What a screen reader adds while hands-free waits for the network. */
+  readonly pausedLabel: string;
   readonly onToggle: () => void;
 }
 
@@ -90,6 +96,13 @@ function resolve(mode: SeamControlMode, activity: SeamActivity): Resolved {
 // ── Geometry ───────────────────────────────────────────────────────────────
 const PILL_W = 66;
 const PILL_H = 28;
+// The touch target is a real box around the pill, not `hitSlop`: the control
+// is absolutely positioned, and on Android a touch outside a view's own
+// layout box never reaches it, whatever slop it declares. Both people reach
+// for this across the phone, so the box is generous: 15 pt beyond the pill at
+// each end and 14 pt into each half, over the threads' empty top padding.
+const HIT_W = 96;
+const HIT_H = 56;
 export const BAR_COUNT = 7;
 
 // ── Wave motion ──────────────────────────────────────────────────────────────
@@ -240,6 +253,8 @@ export function SeamControl({
   activity = 'idle',
   hintTop = null,
   hintBottom = null,
+  accessibilityLabel,
+  pausedLabel,
   onToggle,
 }: SeamControlProps): React.JSX.Element {
   const resolved = resolve(mode, activity);
@@ -322,7 +337,9 @@ export function SeamControl({
     return () => cancelAnimation(glow);
   }, [isOn, glow]);
 
-  // The wave clock. One linear sawtooth for all seven bars — the ripple's shape
+  // The wave clock keeps running under the system's reduced-motion setting:
+  // the wave is the answer to "is it hearing me?", and a still one says no.
+  // One linear sawtooth for all seven bars — the ripple's shape
   // lives in the per-bar formula, not in per-bar animations, so nothing can
   // drift out of step. Reset to 0 before (re)starting: withRepeat replays from
   // whatever the value happened to be when it began, and a cancelled clock left
@@ -337,6 +354,8 @@ export function SeamControl({
       withTiming(1, { duration: RIPPLE_PERIOD[wave], easing: Easing.linear }),
       -1,
       false,
+      undefined,
+      ReduceMotion.Never,
     );
     return () => cancelAnimation(phase);
   }, [wave, phase]);
@@ -350,8 +369,8 @@ export function SeamControl({
   const wrapStyle = useAnimatedStyle(() => ({
     opacity: enter.value,
     transform: [
-      { translateX: -PILL_W / 2 },
-      { translateY: -PILL_H / 2 },
+      { translateX: -HIT_W / 2 },
+      { translateY: -HIT_H / 2 },
       {
         scale:
           (0.86 + 0.14 * enter.value) *
@@ -388,8 +407,13 @@ export function SeamControl({
     transform: [{ scale: 1 + 0.12 * level.value }],
   }));
   // Hint labels breathe with the invite halo — same rhythm, gentler floor,
-  // so the name and the "tappable" signal read as one gesture.
-  const hintStyle = useAnimatedStyle(() => ({ opacity: 0.4 + 0.6 * invite.value }));
+  // so the name and the "tappable" signal read as one gesture. With system
+  // animations off the halo never starts, which would leave the name at its
+  // floor: it is then simply shown in full.
+  const stillHints = useReducedMotion();
+  const hintStyle = useAnimatedStyle(() => ({
+    opacity: stillHints ? 1 : 0.4 + 0.6 * invite.value,
+  }));
   const showHints = isOff && (hintTop !== null || hintBottom !== null);
 
   const waveMotion = wave === null ? null : WAVE_MOTION[wave];
@@ -402,76 +426,78 @@ export function SeamControl({
         onPress={handlePress}
         onPressIn={() => { press.value = withSpring(1, motion.springSnappy); }}
         onPressOut={() => { press.value = withSpring(0, motion.springSnappy); }}
-        hitSlop={10}
         accessibilityRole="switch"
         accessibilityState={{ checked: isOn, disabled: isPaused }}
-        accessibilityValue={isPaused ? { text: 'paused — offline' } : undefined}
-        accessibilityLabel="Hands-free"
+        accessibilityValue={isPaused ? { text: pausedLabel } : undefined}
+        accessibilityLabel={accessibilityLabel}
         style={styles.press}>
-        {/* Invite halo — a 1 px ring 4 px outside the pill, breathing when off. */}
-        <Animated.View style={[styles.invite, inviteStyle]} pointerEvents="none" />
+        {/* Everything drawn is laid out against the pill, not the touch box. */}
+        <View style={styles.pillBox}>
+          {/* Invite halo — a 1 px ring 4 px outside the pill, breathing when off. */}
+          <Animated.View style={[styles.invite, inviteStyle]} pointerEvents="none" />
 
-        {/* Level ring — same geometry as the invite halo (they are never on at
-            the same time), pushed outward by the voice in the room. */}
-        {isOn && <Animated.View style={[styles.pulse, pulseStyle]} pointerEvents="none" />}
+          {/* Level ring — same geometry as the invite halo (they are never on at
+              the same time), pushed outward by the voice in the room. */}
+          {isOn && <Animated.View style={[styles.pulse, pulseStyle]} pointerEvents="none" />}
 
-        {/* Discoverability hints — one label per reader, gone forever after
-            first use. */}
-        {showHints && hintTop !== null && (
-          <Animated.View style={[styles.hintAbove, hintStyle]} pointerEvents="none">
-            <Text variant="serifSmall" style={styles.hintText} numberOfLines={1}>
-              {hintTop}
-            </Text>
+          {/* Discoverability hints — one label per reader, gone forever after
+              first use. */}
+          {showHints && hintTop !== null && (
+            <Animated.View style={[styles.hintAbove, hintStyle]} pointerEvents="none">
+              <Text variant="serifSmall" style={styles.hintText} numberOfLines={1}>
+                {hintTop}
+              </Text>
+            </Animated.View>
+          )}
+          {showHints && hintBottom !== null && (
+            <Animated.View style={[styles.hintBelow, hintStyle]} pointerEvents="none">
+              <Text variant="serifSmall" style={styles.hintText} numberOfLines={1}>
+                {hintBottom}
+              </Text>
+            </Animated.View>
+          )}
+
+          {/* The pill. The recessed-glass feel is a real inset box-shadow
+              (inset 0 1px 2px rgba(0,0,0,.45)) declared in styles.pill, matching
+              the prototype exactly. */}
+          <Animated.View style={[styles.pill, pillStyle]}>
+            {/* Active inner glow (on only). */}
+            <Animated.View style={[StyleSheet.absoluteFill, styles.glow, glowStyle]} pointerEvents="none">
+              <Svg width={PILL_W} height={PILL_H}>
+                <Defs>
+                  <RadialGradient id="voz-glow" cx="50%" cy="50%" rx="50%" ry="50%" fx="50%" fy="50%">
+                    <Stop offset="0" stopColor="#FFFFFF" stopOpacity="0.14" />
+                    <Stop offset="0.7" stopColor="#FFFFFF" stopOpacity="0" />
+                  </RadialGradient>
+                </Defs>
+                <Rect width={PILL_W} height={PILL_H} fill="url(#voz-glow)" />
+              </Svg>
+            </Animated.View>
+
+            {/* The wave. Live states share the phase clock and the mic level;
+                reposo/paused are flat and still. */}
+            <View style={styles.barRow}>
+              {Array.from({ length: BAR_COUNT }, (_, i) =>
+                waveMotion === null ? (
+                  <StillBar key={i} height={BAR_HEIGHT[resolved]} color={BAR_COLOR[resolved]} />
+                ) : (
+                  <WaveBar
+                    key={i}
+                    index={i}
+                    height={BAR_HEIGHT[resolved]}
+                    color={BAR_COLOR[resolved]}
+                    phase={phase}
+                    level={level}
+                    floor={waveMotion.floor}
+                    swing={waveMotion.swing}
+                    reactivity={waveMotion.reactivity}
+                    spread={waveMotion.spread}
+                  />
+                ),
+              )}
+            </View>
           </Animated.View>
-        )}
-        {showHints && hintBottom !== null && (
-          <Animated.View style={[styles.hintBelow, hintStyle]} pointerEvents="none">
-            <Text variant="serifSmall" style={styles.hintText} numberOfLines={1}>
-              {hintBottom}
-            </Text>
-          </Animated.View>
-        )}
-
-        {/* The pill. The recessed-glass feel is a real inset box-shadow
-            (inset 0 1px 2px rgba(0,0,0,.45)) declared in styles.pill, matching
-            the prototype exactly. */}
-        <Animated.View style={[styles.pill, pillStyle]}>
-          {/* Active inner glow (on only). */}
-          <Animated.View style={[StyleSheet.absoluteFill, styles.glow, glowStyle]} pointerEvents="none">
-            <Svg width={PILL_W} height={PILL_H}>
-              <Defs>
-                <RadialGradient id="voz-glow" cx="50%" cy="50%" rx="50%" ry="50%" fx="50%" fy="50%">
-                  <Stop offset="0" stopColor="#FFFFFF" stopOpacity="0.14" />
-                  <Stop offset="0.7" stopColor="#FFFFFF" stopOpacity="0" />
-                </RadialGradient>
-              </Defs>
-              <Rect width={PILL_W} height={PILL_H} fill="url(#voz-glow)" />
-            </Svg>
-          </Animated.View>
-
-          {/* The wave. Live states share the phase clock and the mic level;
-              reposo/paused are flat and still. */}
-          <View style={styles.barRow}>
-            {Array.from({ length: BAR_COUNT }, (_, i) =>
-              waveMotion === null ? (
-                <StillBar key={i} height={BAR_HEIGHT[resolved]} color={BAR_COLOR[resolved]} />
-              ) : (
-                <WaveBar
-                  key={i}
-                  index={i}
-                  height={BAR_HEIGHT[resolved]}
-                  color={BAR_COLOR[resolved]}
-                  phase={phase}
-                  level={level}
-                  floor={waveMotion.floor}
-                  swing={waveMotion.swing}
-                  reactivity={waveMotion.reactivity}
-                  spread={waveMotion.spread}
-                />
-              ),
-            )}
-          </View>
-        </Animated.View>
+        </View>
       </Pressable>
     </Animated.View>
   );
@@ -484,8 +510,14 @@ const styles = StyleSheet.create({
     top: '50%',
   },
   press: {
+    width: HIT_W,
+    height: HIT_H,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  pillBox: {
+    width: PILL_W,
+    height: PILL_H,
   },
   invite: {
     position: 'absolute',

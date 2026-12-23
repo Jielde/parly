@@ -1,13 +1,17 @@
-// SettingsScreen — configuration surface, with a non-technical user
-// (Mom-test) onboarding flow when no API key is configured yet.
+// SettingsScreen — the owner's page, in the app language.
+//
+// Two faces. Opened without a key it is the setup guide (account, credit,
+// key, paste), and it stays the guide until the screen is left, however much
+// is typed: the guide is where "Verify key" and "Start talking" live. Opened
+// with a key it is the settings page, ordered by how often an owner needs
+// each thing: app language, the Mistral account, the names, then the engine
+// choices folded away under "Advanced", and erasing the history last.
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Dimensions,
   Keyboard,
   Linking,
-  Pressable,
   ScrollView,
   StyleSheet,
   TextInput,
@@ -16,6 +20,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import {
+  STT_MODELS,
   TRANSCRIPTION_MODES,
   TRANSLATION_MODELS,
   useSettingsStore,
@@ -24,6 +29,7 @@ import { formatPeople, parsePeople } from '../app/names';
 import { useConversationStore } from '../store/conversationStore';
 import { validateMistralApiKey, type KeyValidation } from '../services/auth/validateApiKey';
 import { log } from '../services/log/logStore';
+import { formatLongDate, useUi, useUiLanguage } from '../i18n/ui';
 import type { RootStackParamList } from '../navigation/types';
 import {
   Button,
@@ -32,19 +38,38 @@ import {
   Text,
   color,
   haptics,
-  radius,
   space,
 } from '../ui';
-import { Section } from './settings/Section';
+import { AppLanguageChips } from './settings/AppLanguageSelector';
+import { BillingHelp } from './settings/BillingHelp';
+import { ChoiceRows } from './settings/ChoiceRows';
+import { ConfirmAction } from './settings/ConfirmAction';
+import { Disclosure } from './settings/Disclosure';
 import { KeyValidationLine } from './settings/KeyValidationLine';
 import { OnboardingSteps } from './settings/OnboardingSteps';
+import { Section } from './settings/Section';
+import {
+  connectionCardFor,
+  draftKeyOutcome,
+  keyStatusAfter,
+  looksLikePaste,
+  needsBillingHelp,
+  statusOfStoredKey,
+} from './settings/keyStatus';
 
-const MISTRAL_CONSOLE_URL = 'https://console.mistral.ai/api-keys';
+// The three pages of Mistral's website the owner is sent to, in the order the
+// guide needs them. All three sit behind Mistral's login, which sends the
+// visitor on to the page asked for once signed in.
+const MISTRAL_ACCOUNT_URL = 'https://console.mistral.ai/';
+const MISTRAL_BILLING_URL = 'https://admin.mistral.ai/organization/billing';
+const MISTRAL_KEYS_URL = 'https://console.mistral.ai/api-keys';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Settings'>;
 
 export function SettingsScreen({ navigation }: Props): React.JSX.Element {
   const insets = useSafeAreaInsets();
+  const ui = useUi();
+  const uiLanguage = useUiLanguage();
   const apiKey = useSettingsStore(s => s.mistralApiKey);
   const keyStatus = useSettingsStore(s => s.keyStatus);
   const setApiKey = useSettingsStore(s => s.setMistralApiKey);
@@ -53,9 +78,18 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
   const setTranslationModel = useSettingsStore(s => s.setTranslationModel);
   const transcriptionMode = useSettingsStore(s => s.transcriptionMode);
   const setTranscriptionMode = useSettingsStore(s => s.setTranscriptionMode);
+  const sttModel = useSettingsStore(s => s.sttModel);
+  const setSttModel = useSettingsStore(s => s.setSttModel);
   const people = useSettingsStore(s => s.people);
   const setPeople = useSettingsStore(s => s.setPeople);
   const clearConversation = useConversationStore(s => s.clear);
+
+  // Decided once, when the screen opens. Deciding it on "is there a key right
+  // now" took the guide away at the first pasted character — before anyone
+  // could press Verify — and deciding it on "is the key valid" would throw an
+  // owner whose key later fails back into the welcome page, away from every
+  // other setting.
+  const [onboarding] = useState(() => apiKey.trim() === '');
 
   // Committed on blur, not on every keystroke: each commit rebuilds the name
   // index and re-configures the pipeline, and neither is anyone's business
@@ -63,7 +97,7 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
   const [draftPeople, setDraftPeople] = useState(() => formatPeople(people));
 
   // The settings store hydrates from disk asynchronously, so the first render
-  // of this screen can carry the seeded defaults rather than the saved list.
+  // of this screen can carry the defaults rather than the saved list.
   // Without this the field would show the wrong names and — worse — blurring
   // it would commit them over the saved ones.
   useEffect(() => {
@@ -72,11 +106,17 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
 
   const [keyValidation, setKeyValidation] = useState<KeyValidation | null>(null);
   const [validating, setValidating] = useState(false);
-  // "Change key" flow: the working key stays untouched until a NEW key
-  // validates. A single tap must never be able to strand the user keyless —
-  // Mistral's console never re-shows an existing key.
+  // A key being typed is a draft, in the guide and in "change key" alike. It
+  // reaches the store only through `draftKeyOutcome`, so a working key is
+  // never traded for a worse one and a single tap can never strand the user
+  // keyless — Mistral's console never re-shows an existing key.
   const [editingKey, setEditingKey] = useState(false);
   const [draftKey, setDraftKey] = useState('');
+  const draftKeyRef = useRef('');
+  // A paste in the guide that nothing has stored or refused yet. Kept if the
+  // owner walks away without pressing Verify: see the unmount effect.
+  const unsavedDraftRef = useRef('');
+  const [historyCleared, setHistoryCleared] = useState(false);
 
   const scrollRef = useRef<ScrollView>(null);
   const inputRef = useRef<TextInput>(null);
@@ -104,81 +144,131 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
     return () => showSub.remove();
   }, []);
 
+  // Leaving the guide with a key in the box that was never verified: keep it,
+  // unverified, exactly as the app always did. The conversation screen checks
+  // an unverified key by itself in the background, so the owner who pastes
+  // and goes straight back is not made to start again.
+  useEffect(() => {
+    return () => {
+      const unsaved = unsavedDraftRef.current.trim();
+      const settings = useSettingsStore.getState();
+      if (unsaved !== '' && settings.mistralApiKey.trim() === '') {
+        settings.setMistralApiKey(unsaved);
+      }
+    };
+  }, []);
+
   const onApiInputFocus = () => { inputFocusedRef.current = true; };
   const onApiInputBlur = () => { inputFocusedRef.current = false; };
 
-  const applyValidationResult = (result: KeyValidation) => {
-    setKeyValidation(result);
-    if (result.status === 'ok') {
-      setKeyStatus('valid');
-      haptics.tick();
-    } else if (result.status === 'invalid' || result.status === 'malformed') {
-      setKeyStatus('invalid');
-      haptics.error();
-    } else {
-      // network/unknown — not the key's fault; leave the status alone.
-      haptics.error();
+  const noteUnexpectedAnswer = (result: KeyValidation) => {
+    // The reader gets "try again in a minute"; the number goes where whoever
+    // is asked to look into it will find it.
+    if (result.status === 'unknown') {
+      log.warn(`[settings] key check answered HTTP ${result.httpStatus}`);
     }
   };
 
-  /** Validate the stored key (onboarding + "check" button). */
+  /** Validate the stored key ("Check the key"). */
   const onValidateKey = async () => {
-    haptics.tap();
     setValidating(true);
     setKeyValidation(null);
     try {
-      applyValidationResult(await validateMistralApiKey(apiKey));
+      const result = await validateMistralApiKey(apiKey);
+      noteUnexpectedAnswer(result);
+      setKeyValidation(result);
+      // A verdict about the key or its account moves the status, so the card
+      // above never contradicts the line below; network/unknown leave it alone.
+      setKeyStatus(keyStatusAfter(result, useSettingsStore.getState().keyStatus));
+      if (result.status === 'ok') haptics.tick();
+      else haptics.error();
     } finally {
       setValidating(false);
     }
   };
 
-  /** Validate the DRAFT key; only replace the stored key on success. */
-  const onValidateDraft = async () => {
-    haptics.tap();
+  const changeDraft = (next: string) => {
+    draftKeyRef.current = next;
+    setDraftKey(next);
+  };
+
+  /** Validate a typed key; store it only as `draftKeyOutcome` allows. */
+  const validateDraft = async (candidate: string) => {
     setValidating(true);
     setKeyValidation(null);
     try {
-      const result = await validateMistralApiKey(draftKey);
+      const result = await validateMistralApiKey(candidate);
+      // The box was edited while Mistral was answering: this verdict is about
+      // text that is no longer there.
+      if (draftKeyRef.current.trim() !== candidate.trim()) return;
+      noteUnexpectedAnswer(result);
       setKeyValidation(result);
-      if (result.status === 'ok') {
-        setApiKey(draftKey.trim());
-        setKeyStatus('valid');
-        setEditingKey(false);
-        setDraftKey('');
-        haptics.tick();
-      } else {
-        haptics.error();
+      const stored = useSettingsStore.getState();
+      const storeAs = draftKeyOutcome(
+        result,
+        statusOfStoredKey(stored.mistralApiKey, stored.keyStatus),
+      );
+      // Stored below, or refused: either way it is no longer "unsaved". Only
+      // a key nobody could check, held back to protect one already in use,
+      // stays in the box — and there is then a stored key, so leaving the
+      // screen does not put it in either.
+      unsavedDraftRef.current = '';
+      if (storeAs !== null) {
+        setApiKey(candidate.trim());
+        setKeyStatus(storeAs);
+        // The guide keeps the key in view next to its verdict; the settings
+        // page folds the form away, since the card now speaks for this key.
+        if (!onboarding) {
+          setEditingKey(false);
+          changeDraft('');
+        }
       }
+      if (result.status === 'ok') haptics.tick();
+      else haptics.error();
     } finally {
       setValidating(false);
     }
+  };
+
+  // validateMistralApiKey answers with a verdict for every failure it knows;
+  // anything else has nothing to tell the reader and must not go unhandled.
+  const verifyDraft = (candidate: string) => {
+    validateDraft(candidate).catch((err) => {
+      log.warn('[settings] key check failed', String(err));
+    });
+  };
+
+  const onChangeDraft = (next: string) => {
+    const previous = draftKeyRef.current;
+    changeDraft(next);
+    setKeyValidation(null);
+    if (onboarding) unsavedDraftRef.current = next;
+    // A paste is a finished key: check it without waiting to be asked.
+    if (!validating && looksLikePaste(previous, next)) verifyDraft(next);
   };
 
   const onStartEditingKey = () => {
-    haptics.tap();
-    setDraftKey('');
+    changeDraft('');
     setKeyValidation(null);
     setEditingKey(true);
   };
 
   const onCancelEditingKey = () => {
-    haptics.tap();
     setEditingKey(false);
-    setDraftKey('');
+    changeDraft('');
     setKeyValidation(null);
   };
 
+  // Erases, and stays: the owner asked a question and gets the answer here,
+  // not a screen that closed under their finger.
   const onClearHistory = () => {
-    haptics.done();
     clearConversation();
-    navigation.goBack();
+    setHistoryCleared(true);
   };
 
-  const openMistralConsole = () => {
-    haptics.tap();
-    Linking.openURL(MISTRAL_CONSOLE_URL).catch((err) => {
-      log.warn('[settings] could not open Mistral console', String(err));
+  const openMistral = (url: string) => {
+    Linking.openURL(url).catch((err) => {
+      log.warn('[settings] could not open Mistral website', String(err));
     });
   };
 
@@ -187,30 +277,13 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
     navigation.goBack();
   };
 
-  const noKey = apiKey.trim() === '';
   const keyOk = keyValidation?.status === 'ok';
-
-  const connectionCard = (() => {
-    if (keyStatus === 'valid') {
-      return {
-        dot: color.ok,
-        title: 'Connected to Mistral',
-        subtitle: 'Your key is stored securely on this device.',
-      };
-    }
-    if (keyStatus === 'invalid') {
-      return {
-        dot: color.error,
-        title: "The key isn't working",
-        subtitle: 'Enter a new key below — the old one stays until it verifies.',
-      };
-    }
-    return {
-      dot: color.warn,
-      title: 'Key added — not verified yet',
-      subtitle: 'Tap "check" to confirm it works.',
-    };
-  })();
+  const connectionCard = connectionCardFor(keyStatus, ui);
+  // A rejected key gets its replacement box without being asked for it: the
+  // card says "paste a new key below", so there has to be a below.
+  const showKeyForm = editingKey || keyStatus === 'invalid';
+  const showBillingHelp = needsBillingHelp(keyValidation, validating, keyStatus);
+  const draftEmpty = draftKey.trim() === '';
 
   return (
     <View style={styles.root}>
@@ -236,202 +309,138 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
               </Text>
               <View style={[styles.eyebrowDot, { backgroundColor: color.accentA }]} />
             </View>
-            <Text variant="serifHero" tone="fg">
-              {noKey ? 'Welcome.' : 'Settings.'}
+            <Text variant="serifHero" tone="fg" accessibilityRole="header">
+              {onboarding ? ui.settings.welcomeTitle : ui.settings.title}
             </Text>
-            <Text variant="serif" tone="fgFaint" style={styles.subhead}>
-              {noKey
-                ? "Let's get Parly up and running in three steps."
-                : 'Manage your connection and clear history.'}
+            <Text variant="serif" tone="fgMuted" style={styles.subhead}>
+              {onboarding ? ui.settings.welcomeSubtitle : ui.settings.subtitle}
             </Text>
           </View>
 
-          {noKey ? (
-            <View style={styles.section}>
+          {/* The first thing on either face: whoever cannot read this page
+              must be able to change that before anything else. */}
+          <Section label={ui.appLanguage.title}>
+            <AppLanguageChips />
+          </Section>
+
+          {onboarding ? (
+            <View style={styles.guide}>
               <OnboardingSteps
-                apiKey={apiKey}
+                draftKey={draftKey}
                 keyValidation={keyValidation}
                 validating={validating}
                 keyOk={keyOk}
-                onChangeKey={(v) => {
-                  setApiKey(v);
-                  setKeyValidation(null);
-                }}
-                onOpenConsole={openMistralConsole}
-                onValidate={onValidateKey}
+                showBillingHelp={showBillingHelp}
+                onChangeKey={onChangeDraft}
+                onOpenAccount={() => openMistral(MISTRAL_ACCOUNT_URL)}
+                onOpenBilling={() => openMistral(MISTRAL_BILLING_URL)}
+                onOpenKeys={() => openMistral(MISTRAL_KEYS_URL)}
+                onValidate={() => verifyDraft(draftKey)}
                 onStart={onStartConversation}
                 inputRef={inputRef}
                 onApiInputFocus={onApiInputFocus}
                 onApiInputBlur={onApiInputBlur}
               />
+              {/* A key check that fails is exactly when somebody helping from
+                  afar asks for the log, and this face has no "Advanced". */}
+              <View style={styles.guideLogs}>
+                <Button
+                  label={ui.settings.logs}
+                  variant="ghost"
+                  onPress={() => navigation.navigate('Logs')}
+                />
+                <Text variant="serif" tone="fgMuted" style={styles.hintLine}>
+                  {ui.settings.logsHint}
+                </Text>
+              </View>
             </View>
           ) : (
-            <Section label="CONNECTION">
-              <Surface style={styles.connectedCard}>
-                <View style={styles.connectedRow}>
-                  <View style={[styles.connectedDot, { backgroundColor: connectionCard.dot }]} />
-                  <View style={styles.flex}>
-                    <Text variant="body" tone="fg">{connectionCard.title}</Text>
-                    <Text variant="bodySmall" tone="fgFaint">
-                      {connectionCard.subtitle}
-                    </Text>
-                  </View>
-                </View>
-              </Surface>
-
-              {!editingKey && (
-                <>
-                  <View style={styles.keyActionRow}>
-                    <KeyValidationLine state={keyValidation} validating={validating} />
-                    <Pressable
-                      onPress={onValidateKey}
-                      disabled={validating}
-                      accessibilityRole="button"
-                      accessibilityLabel="Check connection"
-                      style={({ pressed }) => [
-                        styles.verifyBtn,
-                        pressed && styles.verifyBtnPressed,
-                        validating && styles.verifyBtnDisabled,
-                      ]}>
-                      {validating ? (
-                        <ActivityIndicator color={color.fgMuted} size="small" />
-                      ) : (
-                        <Text variant="serifSmall" tone="fgMuted">check</Text>
-                      )}
-                    </Pressable>
-                  </View>
-                  <Pressable
-                    onPress={onStartEditingKey}
-                    hitSlop={10}
-                    accessibilityRole="button"
-                    accessibilityLabel="Change key"
-                    style={({ pressed }) => [styles.replaceLink, pressed && styles.replaceLinkPressed]}>
-                    <Text variant="serifSmall" tone="fgFaint">
-                      change key
-                    </Text>
-                  </Pressable>
-                </>
-              )}
-
-              {editingKey && (
-                <View style={styles.editZone}>
-                  <Text variant="bodySmall" tone="fgMuted" style={styles.editHint}>
-                    Paste the new key. Your current key keeps working until the
-                    new one verifies.
-                  </Text>
-                  <Surface style={styles.editInputCard}>
-                    <TextInput
-                      value={draftKey}
-                      onChangeText={setDraftKey}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      spellCheck={false}
-                      style={styles.editInput}
-                      placeholder="Paste the new key here"
-                      placeholderTextColor={color.fgGhost}
-                    />
-                  </Surface>
-                  <View style={styles.editActions}>
-                    <Pressable
-                      onPress={onValidateDraft}
-                      disabled={validating || draftKey.trim() === ''}
-                      accessibilityRole="button"
-                      accessibilityLabel="Verify the new key"
-                      style={({ pressed }) => [
-                        styles.verifyBtn,
-                        pressed && styles.verifyBtnPressed,
-                        (validating || draftKey.trim() === '') && styles.verifyBtnDisabled,
-                      ]}>
-                      {validating ? (
-                        <ActivityIndicator color={color.fgMuted} size="small" />
-                      ) : (
-                        <Text variant="serifSmall" tone="fgMuted">verify &amp; replace</Text>
-                      )}
-                    </Pressable>
-                    <Pressable
-                      onPress={onCancelEditingKey}
-                      hitSlop={10}
-                      accessibilityRole="button"
-                      accessibilityLabel="Keep the current key"
-                      style={({ pressed }) => [styles.replaceLink, pressed && styles.replaceLinkPressed]}>
-                      <Text variant="serifSmall" tone="fgFaint">keep current key</Text>
-                    </Pressable>
-                  </View>
-                  <View style={styles.feedbackRow}>
-                    <KeyValidationLine state={keyValidation} validating={validating} />
-                  </View>
-                </View>
-              )}
-            </Section>
-          )}
-
-          {!noKey && (
             <>
-              <Section label="TRANSLATION">
-                {TRANSLATION_MODELS.map(m => {
-                  const selected = m.id === translationModel;
-                  return (
-                    <Pressable
-                      key={m.id}
-                      onPress={() => {
-                        haptics.tick();
-                        setTranslationModel(m.id);
-                      }}
-                      accessibilityRole="radio"
-                      accessibilityLabel={m.label}
-                      accessibilityState={{ selected }}
-                      style={({ pressed }) => [
-                        styles.modelRow,
-                        pressed && styles.modelRowPressed,
-                        selected && styles.modelRowSelected,
-                      ]}>
-                      <View
-                        style={[styles.modelRadio, selected && styles.modelRadioSelected]}
-                      />
-                      <Text variant="body" tone={selected ? 'fg' : 'fgMuted'}>
-                        {m.label}
+              <Section label={ui.settings.account}>
+                <Surface style={styles.connectedCard}>
+                  <View style={styles.connectedRow}>
+                    <View style={[styles.connectedDot, { backgroundColor: color[connectionCard.tone] }]} />
+                    <View style={styles.flex}>
+                      <Text variant="body" tone="fg">{connectionCard.title}</Text>
+                      <Text variant="bodySmall" tone="fgMuted">
+                        {connectionCard.subtitle}
                       </Text>
-                    </Pressable>
-                  );
-                })}
+                    </View>
+                  </View>
+                </Surface>
+
+                <KeyValidationLine state={keyValidation} validating={validating} />
+                <BillingHelp
+                  visible={showBillingHelp}
+                  onOpenBilling={() => openMistral(MISTRAL_BILLING_URL)}
+                />
+
+                {showKeyForm ? (
+                  <View style={styles.keyForm}>
+                    <Text variant="bodySmall" tone="fgMuted" style={styles.keyFormHint}>
+                      {ui.key.editHint}
+                    </Text>
+                    <Surface style={styles.inputCard}>
+                      <TextInput
+                        ref={inputRef}
+                        value={draftKey}
+                        onChangeText={onChangeDraft}
+                        onFocus={onApiInputFocus}
+                        onBlur={onApiInputBlur}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        spellCheck={false}
+                        style={styles.input}
+                        placeholder={ui.key.newKeyPlaceholder}
+                        placeholderTextColor={color.fgFaint}
+                        accessibilityLabel={ui.key.newKeyPlaceholder}
+                      />
+                    </Surface>
+                    <View style={styles.stack}>
+                      <Button
+                        label={ui.key.verifyAndReplace}
+                        busy={validating}
+                        disabled={draftEmpty}
+                        onPress={() => verifyDraft(draftKey)}
+                      />
+                      <Button
+                        label={`${ui.key.openKeys}  ↗`}
+                        variant="secondary"
+                        onPress={() => openMistral(MISTRAL_KEYS_URL)}
+                      />
+                      {/* A rejected key opens this form by itself; there is
+                          then nothing to go back to but checking it again. */}
+                      {editingKey ? (
+                        <Button
+                          label={ui.key.keepCurrent}
+                          variant="ghost"
+                          onPress={onCancelEditingKey}
+                        />
+                      ) : (
+                        <Button
+                          label={ui.key.check}
+                          variant="ghost"
+                          disabled={validating}
+                          onPress={onValidateKey}
+                        />
+                      )}
+                    </View>
+                  </View>
+                ) : (
+                  <View style={styles.stack}>
+                    <Button
+                      label={ui.key.check}
+                      variant="secondary"
+                      busy={validating}
+                      onPress={onValidateKey}
+                    />
+                    <Button label={ui.key.change} variant="ghost" onPress={onStartEditingKey} />
+                  </View>
+                )}
               </Section>
 
-              <Section label="TRANSCRIPTION">
-                {TRANSCRIPTION_MODES.map(m => {
-                  const selected = m.id === transcriptionMode;
-                  return (
-                    <Pressable
-                      key={m.id}
-                      onPress={() => {
-                        haptics.tick();
-                        setTranscriptionMode(m.id);
-                      }}
-                      accessibilityRole="radio"
-                      accessibilityLabel={m.label}
-                      accessibilityState={{ selected }}
-                      style={({ pressed }) => [
-                        styles.modelRow,
-                        pressed && styles.modelRowPressed,
-                        selected && styles.modelRowSelected,
-                      ]}>
-                      <View
-                        style={[styles.modelRadio, selected && styles.modelRadioSelected]}
-                      />
-                      <Text variant="body" tone={selected ? 'fg' : 'fgMuted'}>
-                        {m.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-                <Text variant="serifSmall" tone="fgFaint" style={styles.hintLine}>
-                  Accurate gives the recogniser more of the sentence before it
-                  commits to a word. Fast answers sooner and slips more on quick
-                  speech.
-                </Text>
-              </Section>
-
-              <Section label="NAMES">
-                <Surface style={styles.editInputCard}>
+              <Section label={ui.settings.conversation}>
+                <Surface style={styles.inputCard}>
                   <TextInput
                     value={draftPeople}
                     onChangeText={setDraftPeople}
@@ -441,39 +450,96 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
                     autoCorrect={false}
                     spellCheck={false}
                     multiline
-                    style={styles.editInput}
-                    placeholder="Ana, Bruno, José Antonio"
-                    placeholderTextColor={color.fgGhost}
-                    accessibilityLabel="Names used in this conversation"
+                    style={styles.input}
+                    placeholder={ui.settings.namesPlaceholder}
+                    placeholderTextColor={color.fgFaint}
+                    accessibilityLabel={ui.settings.namesLabel}
                   />
                 </Surface>
-                <Text variant="serifSmall" tone="fgFaint" style={styles.hintLine}>
-                  Who is in the conversation, spelled the way you want to see
-                  them. Names are what speech recognition gets wrong most, and
-                  this is what it corrects towards.
+                <Text variant="serif" tone="fgMuted" style={styles.hintLine}>
+                  {ui.settings.namesHint}
                 </Text>
               </Section>
 
-              <Section label="CONVERSATION">
-                <Button
-                  label="Clear history"
-                  variant="danger"
-                  onPress={onClearHistory}
-                />
-              </Section>
+              <Disclosure label={ui.settings.advanced} hint={ui.settings.advancedHint}>
+                <Section label={ui.settings.translation}>
+                  <ChoiceRows
+                    choices={TRANSLATION_MODELS.map(m => ({
+                      id: m.id,
+                      label: ui.settings.translationChoices[m.id],
+                      detail: m.name,
+                    }))}
+                    selectedId={translationModel}
+                    onSelect={setTranslationModel}
+                  />
+                </Section>
 
-              <Section label="DIAGNOSTICS">
+                <Section label={ui.settings.listening}>
+                  <ChoiceRows
+                    choices={TRANSCRIPTION_MODES.map(m => ({
+                      id: m.id,
+                      label: ui.settings.listeningChoices[m.id],
+                      detail: ui.settings.listeningDetails[m.id],
+                    }))}
+                    selectedId={transcriptionMode}
+                    onSelect={setTranscriptionMode}
+                  />
+                </Section>
+
+                <Section label={ui.settings.engine}>
+                  <ChoiceRows
+                    choices={STT_MODELS.map(m => ({
+                      id: m.id,
+                      label:
+                        m.retires === null ? ui.settings.engineCurrent : ui.settings.enginePrevious,
+                      detail:
+                        m.retires === null
+                          ? m.name
+                          : `${m.name}  ·  ${ui.settings.retires(formatLongDate(m.retires, uiLanguage))}`,
+                    }))}
+                    selectedId={sttModel}
+                    onSelect={setSttModel}
+                  />
+                  <Text variant="serif" tone="fgMuted" style={styles.hintLine}>
+                    {ui.settings.engineHint}
+                  </Text>
+                </Section>
+
                 <Button
-                  label="View logs"
+                  label={ui.settings.logs}
                   variant="secondary"
                   onPress={() => navigation.navigate('Logs')}
                 />
+                <Text variant="serif" tone="fgMuted" style={styles.hintLine}>
+                  {ui.settings.logsHint}
+                </Text>
+              </Disclosure>
+
+              <Section label={ui.settings.history}>
+                {historyCleared ? (
+                  <Text
+                    variant="bodySmall"
+                    tone="fgMuted"
+                    accessibilityLiveRegion="polite"
+                    style={styles.cleared}>
+                    {ui.settings.historyCleared}
+                  </Text>
+                ) : (
+                  <ConfirmAction
+                    label={ui.settings.clearHistory}
+                    question={ui.settings.clearHistoryQuestion}
+                    detail={ui.settings.clearHistoryDetail}
+                    confirmLabel={ui.settings.clearHistoryConfirm}
+                    cancelLabel={ui.settings.cancel}
+                    onConfirm={onClearHistory}
+                  />
+                )}
               </Section>
             </>
           )}
 
           <Text variant="serif" tone="fgGhost" style={styles.versionTag}>
-            PARLY — DUSK
+            PARLY
           </Text>
       </ScrollView>
     </View>
@@ -482,7 +548,8 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: color.bg },
-  hintLine: { marginTop: space.sm, lineHeight: 18 },
+  hintLine: { marginTop: space.sm, lineHeight: 19, paddingHorizontal: 4 },
+  guideLogs: { marginTop: space.xl },
   flex: { flex: 1 },
   content: {
     paddingHorizontal: space.xl,
@@ -512,7 +579,7 @@ const styles = StyleSheet.create({
     paddingRight: space.xl,
     lineHeight: 20,
   },
-  section: {
+  guide: {
     marginBottom: space.xxl,
   },
   connectedCard: {
@@ -529,92 +596,32 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     marginRight: space.sm,
   },
-  keyActionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: space.sm,
-    paddingHorizontal: 4,
-    minHeight: 30,
+  // One column of full-width buttons: the same shape for every action on the
+  // page, the most likely one on top.
+  stack: {
+    marginTop: space.md,
+    gap: space.xs,
   },
-  verifyBtn: {
-    paddingHorizontal: space.md,
-    paddingVertical: 8,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: color.hairlineStrong,
-    minWidth: 100,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  verifyBtnPressed: {
-    backgroundColor: color.surface2,
-  },
-  verifyBtnDisabled: {
-    opacity: 0.4,
-  },
-  replaceLink: {
-    alignSelf: 'flex-start',
-    marginTop: space.sm,
-    paddingHorizontal: 4,
-    paddingVertical: 6,
-  },
-  replaceLinkPressed: {
-    opacity: 0.5,
-  },
-  editZone: {
+  keyForm: {
     marginTop: space.md,
   },
-  editHint: {
+  keyFormHint: {
     marginBottom: space.sm,
     paddingHorizontal: 4,
   },
-  editInputCard: {
+  inputCard: {
     paddingVertical: 4,
   },
-  editInput: {
+  input: {
     color: color.fg,
     fontSize: 15,
     paddingHorizontal: space.sm,
     paddingVertical: 12,
     letterSpacing: 0.2,
   },
-  editActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: space.sm,
-  },
-  feedbackRow: {
-    minHeight: 22,
-    marginTop: space.xs,
+  cleared: {
     paddingHorizontal: 4,
-  },
-  modelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: space.md,
-    paddingVertical: 12,
-    borderRadius: radius.md,
-    marginBottom: 2,
-  },
-  modelRowPressed: {
-    backgroundColor: color.surface2,
-  },
-  modelRowSelected: {
-    backgroundColor: color.surface1,
-  },
-  modelRadio: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    borderWidth: 1.5,
-    borderColor: color.hairlineStrong,
-    marginRight: space.sm,
-  },
-  modelRadioSelected: {
-    borderColor: color.ok,
-    backgroundColor: color.ok,
+    paddingVertical: space.sm,
   },
   versionTag: {
     textAlign: 'center',

@@ -13,6 +13,10 @@
 //
 // One unified glyph instead of 5 different ones makes the whole turn feel
 // like a continuous gesture rather than a stack of unrelated states.
+//
+// The loops here say which stage the turn is in, so they are exempt from the
+// system's reduced-motion setting: frozen, the spinner is a broken ring and
+// the speaking wave a bare dot.
 
 import React, { useEffect } from 'react';
 import { StyleSheet, View, type ViewStyle } from 'react-native';
@@ -23,6 +27,7 @@ import Animated, {
   useSharedValue,
   withRepeat,
   withTiming,
+  ReduceMotion,
 } from 'react-native-reanimated';
 import type { TurnStage } from '../../store/conversationStore';
 import { color as palette } from '../theme';
@@ -97,6 +102,8 @@ function Spinner({ accent, size }: { accent: string; size: number }): React.JSX.
       withTiming(1, { duration: 1100, easing: Easing.linear }),
       -1,
       false,
+      undefined,
+      ReduceMotion.Never,
     );
     return () => cancelAnimation(r);
   }, [r]);
@@ -126,6 +133,8 @@ function SpeakingWave({ accent, size }: { accent: string; size: number }): React
       withTiming(1, { duration: 720, easing: Easing.out(Easing.quad) }),
       -1,
       false,
+      undefined,
+      ReduceMotion.Never,
     );
     return () => cancelAnimation(v);
   }, [v]);

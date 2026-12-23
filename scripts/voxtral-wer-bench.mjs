@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 //
-// voxtral-wer-bench — measure the transcript, not the latency.
+// voxtral-wer-bench — measure the transcript, and the latency next to it.
 //
 // This app has three rounds of on-device latency measurement behind it, broken
 // down per link of the chain, and had exactly zero measurements of accuracy.
@@ -29,10 +29,37 @@
 //                                   the transcript has been quiet for 140 ms.
 //                                   What the app does now.
 //   --names "A,B,C"     Also score these names specifically.
-//   --model <id>        Default: voxtral-mini-transcribe-realtime-2602.
+//   --unit word|char    What an error is counted in. Words (WER) mean nothing
+//                       for a script written without spaces — a Japanese
+//                       sentence is one "word", and one wrong character in it
+//                       scores 100% — so those are scored per character (CER).
+//                       Default: decided from the references — char when they
+//                       are mostly Han, kana or Thai, word otherwise. One unit
+//                       for the whole run, so every row is comparable.
+//   --model <ids>       Models to compare, comma-separated — a matrix axis like
+//                       the others. Default: voxtral-mini-transcribe-realtime-3-1.
+//                       The previous generation is
+//                       voxtral-mini-transcribe-realtime-2602.
+//   --lang <codes>      The language(s) of the recordings, sent as a session
+//                       hint to 3.x models only (the legacy session schema
+//                       refuses it): one code → `language`, two to five
+//                       comma-separated → `languages`. Example: --lang fr,en.
+//                       A refused hint is retried without, and the row says so.
 //   --runs <n>          Repeats per configuration (default 1). The server is
 //                       not deterministic; 2-3 runs make small gaps readable.
 //   --verbose           Print every hypothesis, not just the summary.
+//
+// Latency, reported per configuration as median / p90 over files and runs:
+//   first  — first audio chunk sent → first transcription.text.delta. Includes
+//            whatever silence the recording opens with, so compare it between
+//            configurations, not against a stopwatch.
+//   flush  — input_audio.flush → transcription.done, every flush in the file.
+//   end    — last audio chunk sent → the final transcription.done. What a
+//            speaker waits after they stop.
+// The audio is replayed at wallclock speed, which is what makes these
+// comparable to live use.
+//
+// Needs Node 22+ (global WebSocket) and nothing else.
 //
 // Recording the fixtures: record the way the app is actually used — the phone
 // flat on a table between two people, at normal conversational speed, with
@@ -47,8 +74,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ENDPOINT = 'wss://api.mistral.ai/v1/audio/transcriptions/realtime';
-const DEFAULT_MODEL = 'voxtral-mini-transcribe-realtime-2602';
+// Overridable so the socket half can be exercised against a local stand-in.
+const ENDPOINT =
+  process.env.VOXTRAL_REALTIME_URL ?? 'wss://api.mistral.ai/v1/audio/transcriptions/realtime';
+const DEFAULT_MODEL = 'voxtral-mini-transcribe-realtime-3-1';
 const SAMPLE_RATE = 16_000;
 const CHUNK_MS = 100;
 
@@ -72,6 +101,19 @@ const AGC = {
   downMs: 180,
 };
 
+// Mirrors of isVoxtral3Model() / isValidStreamingDelayMs() in
+// src/services/stt/VoxtralRealtimeClient.ts.
+const isVoxtral3Model = (model) =>
+  /^voxtral-mini-transcribe-realtime-(?:3(?:-\d+)?|latest)$/.test(model);
+const isValidDelay = (ms) =>
+  Number.isInteger(ms) && (ms === 2400 || (ms >= 80 && ms <= 1200 && ms % 80 === 0));
+
+/** The session fields a model gets beyond audio format and delay. */
+function languageHint(model, lang) {
+  if (!isVoxtral3Model(model) || lang.length === 0) return null;
+  return lang.length === 1 ? { language: lang[0] } : { languages: lang };
+}
+
 // ── Arguments ────────────────────────────────────────────────────────────────
 
 function parseArgs(argv) {
@@ -81,7 +123,9 @@ function parseArgs(argv) {
     agc: [false, true],
     endpoint: ['end', 'pause', 'settled'],
     names: [],
-    model: DEFAULT_MODEL,
+    unit: null,
+    model: [DEFAULT_MODEL],
+    lang: [],
     runs: 1,
     verbose: false,
   };
@@ -93,7 +137,9 @@ function parseArgs(argv) {
     else if (a === '--agc') out.agc = next().split(',').map((v) => v === 'on' || v === 'true');
     else if (a === '--endpoint') out.endpoint = next().split(',');
     else if (a === '--names') out.names = next().split(',').map((s) => s.trim()).filter(Boolean);
-    else if (a === '--model') out.model = next();
+    else if (a === '--unit') out.unit = next();
+    else if (a === '--model') out.model = next().split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--lang') out.lang = next().split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     else if (a === '--runs') out.runs = parseInt(next(), 10);
     else if (a === '--verbose') out.verbose = true;
     else if (a === '--help' || a === '-h') { printHelp(); process.exit(0); }
@@ -105,6 +151,7 @@ function parseArgs(argv) {
 function printHelp() {
   const header = fs.readFileSync(new URL(import.meta.url), 'utf8')
     .split('\n')
+    .slice(1)
     .filter((l) => l.startsWith('//'))
     .map((l) => l.replace(/^\/\/ ?/, ''))
     .join('\n');
@@ -240,11 +287,16 @@ function pauseOffsets(pcm) {
 
 // ── Scoring ──────────────────────────────────────────────────────────────────
 
-/** Case, punctuation and spacing are the recogniser's to tidy; words are not. */
+/**
+ * Case, punctuation and spacing are the recogniser's to tidy; words are not.
+ * NFKC first, so full-width forms (！ ？ ３) are the same characters as their
+ * ASCII twins, and \p{P} rather than a list, so 、。「」・ go the way of . , " '.
+ */
 function normalize(text) {
   return text
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[.,!?;:¿¡"“”'’()[\]…—–-]/g, ' ')
+    .replace(/\p{P}/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -254,7 +306,39 @@ function words(text) {
   return n.length === 0 ? [] : n.split(' ');
 }
 
-/** Levenshtein over words: substitutions + insertions + deletions. */
+/** Characters, spacing dropped: where a script has no spaces, whether the
+ *  recogniser put one in is not an error and not a word boundary either. */
+function chars(text) {
+  return Array.from(normalize(text).replace(/ /g, ''));
+}
+
+/** The units a transcript is scored in: 'word' → WER, 'char' → CER. */
+function tokens(text, unit) {
+  return unit === 'char' ? chars(text) : words(text);
+}
+
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
+const LETTER = /\p{L}/u;
+
+/**
+ * 'char' when the references are mostly written in a script without spaces.
+ * Decided once over all of them rather than per file: a run that mixed units
+ * would add word errors to character errors and call the sum a rate.
+ */
+function scoringUnit(references) {
+  let letters = 0;
+  let unspaced = 0;
+  for (const reference of references) {
+    for (const ch of reference) {
+      if (!LETTER.test(ch)) continue;
+      letters++;
+      if (UNSPACED.test(ch)) unspaced++;
+    }
+  }
+  return letters > 0 && unspaced * 2 > letters ? 'char' : 'word';
+}
+
+/** Levenshtein over tokens: substitutions + insertions + deletions. */
 function editDistance(a, b) {
   let prev = Array.from({ length: b.length + 1 });
   let curr = Array.from({ length: b.length + 1 });
@@ -274,13 +358,13 @@ function editDistance(a, b) {
 }
 
 /** How many of the reference's occurrences of each name survived. */
-function nameScore(reference, hypothesis, names) {
+function nameScore(reference, hypothesis, names, unit = 'word') {
   let expected = 0;
   let found = 0;
-  const refWords = words(reference);
-  const hypWords = words(hypothesis);
+  const refWords = tokens(reference, unit);
+  const hypWords = tokens(hypothesis, unit);
   for (const name of names) {
-    const parts = words(name);
+    const parts = tokens(name, unit);
     if (parts.length === 0) continue;
     const count = (haystack) => {
       let n = 0;
@@ -297,6 +381,20 @@ function nameScore(reference, hypothesis, names) {
   return { expected, found };
 }
 
+/** Nearest-rank percentile of an unsorted sample; null when it is empty. */
+function percentile(values, p) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.ceil((p / 100) * sorted.length);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))];
+}
+
+/** "median / p90" in ms, or a dash when nothing was measured. */
+function formatLatency(values) {
+  if (values.length === 0) return '—';
+  return `${Math.round(percentile(values, 50))}/${Math.round(percentile(values, 90))}`;
+}
+
 // ── One transcription ────────────────────────────────────────────────────────
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -307,9 +405,9 @@ function encodeChunk(pcm, from, to) {
 
 /**
  * Replay one recording through the realtime socket and return the transcript
- * the app would have assembled from it.
+ * the app would have assembled from it, with how long the server took.
  */
-async function transcribe(pcm, { delay, endpoint, model, apiKey }) {
+async function transcribe(pcm, { delay, endpoint, model, apiKey, lang = [] }) {
   const ws = new WebSocket(`${ENDPOINT}?model=${encodeURIComponent(model)}`, {
     headers: { Authorization: `Bearer ${apiKey}` },
   });
@@ -317,57 +415,125 @@ async function transcribe(pcm, { delay, endpoint, model, apiKey }) {
   let segments = [];
   let accumulated = '';
   let lastDeltaAt = 0;
+  let firstDeltaAt = null;
   let pendingDone = null;
+  let created = false;
+  let updated = false;
+  let closed = false;
+  let failure = null;
+  let wake = null;
+  const sessionErrors = [];
+  const poke = () => { wake?.(); wake = null; };
 
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('handshake timeout')), 10_000);
-    ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({
-        type: 'session.update',
-        session: {
-          audio_format: { encoding: 'pcm_s16le', sample_rate: SAMPLE_RATE },
-          target_streaming_delay_ms: delay,
-        },
-      }));
-    });
-    ws.addEventListener('error', (e) => { clearTimeout(timer); reject(new Error(`socket error: ${e.message ?? e}`)); });
-    ws.addEventListener('message', (ev) => {
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch { return; }
-      if (msg.type === 'session.created' || msg.type === 'session.updated') {
-        clearTimeout(timer);
-        resolve();
-        return;
-      }
-      if (msg.type === 'transcription.text.delta') {
-        accumulated += msg.text ?? '';
-        lastDeltaAt = Date.now();
-        return;
-      }
-      if (msg.type === 'transcription.done') {
-        segments.push((msg.text ?? accumulated).trim());
-        accumulated = '';
-        pendingDone?.();
-        pendingDone = null;
-        return;
-      }
-      if (msg.type === 'error') {
-        clearTimeout(timer);
-        reject(new Error(JSON.stringify(msg.error)));
-      }
-    });
+  const base = {
+    audio_format: { encoding: 'pcm_s16le', sample_rate: SAMPLE_RATE },
+    target_streaming_delay_ms: delay,
+  };
+  const hint = languageHint(model, lang);
+  let streaming = false;
+
+  ws.addEventListener('open', () => {
+    ws.send(JSON.stringify({ type: 'session.update', session: { ...base, ...hint } }));
   });
+  ws.addEventListener('error', (e) => {
+    failure ??= new Error(`socket error: ${e.message ?? e.type ?? e}`);
+    poke();
+  });
+  ws.addEventListener('close', (e) => {
+    closed = true;
+    if (!streaming) failure ??= new Error(`socket closed during handshake (code=${e.code})`);
+    pendingDone?.(false);
+    pendingDone = null;
+    poke();
+  });
+  ws.addEventListener('message', (ev) => {
+    let msg;
+    try { msg = JSON.parse(String(ev.data)); } catch { return; }
+    if (msg.type === 'session.created') { created = true; poke(); return; }
+    if (msg.type === 'session.updated') { updated = true; poke(); return; }
+    if (msg.type === 'transcription.text.delta') {
+      accumulated += msg.text ?? '';
+      lastDeltaAt = Date.now();
+      firstDeltaAt ??= lastDeltaAt;
+      return;
+    }
+    if (msg.type === 'transcription.done') {
+      segments.push((msg.text ?? accumulated).trim());
+      accumulated = '';
+      pendingDone?.(true);
+      pendingDone = null;
+      return;
+    }
+    if (msg.type === 'error') {
+      // Before audio, an error answers the session.update and the handshake
+      // below decides what to do with it. After, it ends the file: a row
+      // scored on half a transcript would look like a model being bad.
+      if (streaming) failure ??= new Error(JSON.stringify(msg.error));
+      else sessionErrors.push(msg.error);
+      poke();
+    }
+  });
+
+  const waitFor = async (condition, ms) => {
+    const deadline = Date.now() + ms;
+    while (!condition() && failure === null && Date.now() < deadline) {
+      await Promise.race([new Promise((r) => { wake = r; }), sleep(50)]);
+    }
+    return condition();
+  };
+
+  // ── Handshake — the app's, step for step ──────────────────────────────────
+  // Without a hint, session.created is enough. With one, the answer to the
+  // session.update is waited for (the settings lock at the first audio chunk);
+  // a refusal is retried once without the hint, and a server that says nothing
+  // gets its audio anyway.
+  let hintRefused = false;
+  try {
+    if (!(await waitFor(() => created, 10_000))) throw failure ?? new Error('handshake timeout');
+    if (hint !== null) {
+      await waitFor(() => updated || sessionErrors.length > 0, 1_500);
+      if (sessionErrors.length > 0 && !updated) {
+        hintRefused = true;
+        const refusals = sessionErrors.length;
+        ws.send(JSON.stringify({ type: 'session.update', session: base }));
+        await waitFor(() => updated || sessionErrors.length > refusals, 1_500);
+        if (sessionErrors.length > refusals) throw new Error(JSON.stringify(sessionErrors.at(-1)));
+      }
+    } else if (sessionErrors.length > 0) {
+      throw new Error(JSON.stringify(sessionErrors[0]));
+    }
+    if (failure) throw failure;
+  } catch (e) {
+    try { ws.close(); } catch { /* already closed */ }
+    throw e;
+  }
+  streaming = true;
+
+  const flushToDone = [];
+  let flushTimeouts = 0;
+  /** Flush, wait for the answer, and time it. */
+  const flush = async (timeoutMs) => {
+    const answered = new Promise((r) => { pendingDone = r; });
+    const flushedAt = Date.now();
+    ws.send(JSON.stringify({ type: 'input_audio.flush' }));
+    const got = await Promise.race([answered, sleep(timeoutMs).then(() => false)]);
+    if (got) flushToDone.push(Date.now() - flushedAt);
+    else flushTimeouts++;
+    return got;
+  };
 
   const flushPoints = endpoint === 'end' ? [] : pauseOffsets(pcm);
   const samplesPerChunk = (SAMPLE_RATE * CHUNK_MS) / 1000;
   let nextFlush = 0;
+  let firstChunkAt = null;
 
-  for (let off = 0; off < pcm.length; off += samplesPerChunk) {
+  for (let off = 0; off < pcm.length && !closed && failure === null; off += samplesPerChunk) {
     const end = Math.min(off + samplesPerChunk, pcm.length);
+    firstChunkAt ??= Date.now();
     ws.send(JSON.stringify({ type: 'input_audio.append', audio: encodeChunk(pcm, off, end) }));
     await sleep(CHUNK_MS); // vLLM rejects audio arriving faster than wallclock
 
-    while (nextFlush < flushPoints.length && flushPoints[nextFlush] <= end) {
+    while (nextFlush < flushPoints.length && flushPoints[nextFlush] <= end && !closed) {
       nextFlush++;
       if (endpoint === 'settled') {
         // What the app does now: hold the flush until the transcript has been
@@ -375,21 +541,34 @@ async function transcribe(pcm, { delay, endpoint, model, apiKey }) {
         // server is still emitting.
         while (Date.now() - lastDeltaAt < PARTIAL_SETTLED_MS) await sleep(20);
       }
-      const answered = new Promise((r) => { pendingDone = r; });
-      ws.send(JSON.stringify({ type: 'input_audio.flush' }));
-      await Promise.race([answered, sleep(4_000)]);
+      await flush(4_000);
     }
   }
 
-  const answered = new Promise((r) => { pendingDone = r; });
-  ws.send(JSON.stringify({ type: 'input_audio.flush' }));
-  await Promise.race([answered, sleep(6_000)]);
-  ws.send(JSON.stringify({ type: 'input_audio.end' }));
-  ws.close();
+  const audioEndedAt = Date.now();
+  let endToDone = null;
+  if (!closed && failure === null) {
+    if (await flush(6_000)) endToDone = Date.now() - audioEndedAt;
+    if (!closed) {
+      ws.send(JSON.stringify({ type: 'input_audio.end' }));
+      ws.close();
+    }
+  }
+  if (failure) throw failure;
+  if (closed && endToDone === null) throw new Error('socket closed before the final transcription.done');
 
   const tail = accumulated.trim();
   if (tail.length > 0) segments.push(tail);
-  return segments.filter(Boolean).join(' ');
+  return {
+    text: segments.filter(Boolean).join(' '),
+    hintRefused,
+    latency: {
+      firstDelta: firstDeltaAt !== null && firstChunkAt !== null ? firstDeltaAt - firstChunkAt : null,
+      flushToDone,
+      flushTimeouts,
+      endToDone,
+    },
+  };
 }
 
 // ── Main ─────────────────────────────────────────────────────────────────────
@@ -421,22 +600,52 @@ async function main() {
     process.exit(1);
   }
 
+  const badDelay = opts.delay.find((d) => !isValidDelay(d));
+  if (badDelay !== undefined) {
+    console.error(`--delay ${badDelay}: the API takes a multiple of 80 from 80 to 1200, or 2400.`);
+    process.exit(1);
+  }
+  if (opts.unit !== null && opts.unit !== 'word' && opts.unit !== 'char') {
+    console.error(`--unit ${opts.unit}: word or char.`);
+    process.exit(1);
+  }
+  const unit = opts.unit ?? scoringUnit(files.map((f) => f.reference));
+  const rate = unit === 'char' ? 'CER' : 'WER';
+  const unitPlural = unit === 'char' ? 'chars' : 'words';
+  if (opts.lang.length > 5) {
+    console.error('--lang: `languages` takes 2 to 5 candidates.');
+    process.exit(1);
+  }
+
   const totalSeconds = files.reduce((s, f) => s + f.pcm.length / SAMPLE_RATE, 0);
   const configs = [];
-  for (const delay of opts.delay) {
-    for (const agc of opts.agc) {
-      for (const endpoint of opts.endpoint) configs.push({ delay, agc, endpoint });
+  for (const model of opts.model) {
+    for (const delay of opts.delay) {
+      for (const agc of opts.agc) {
+        for (const endpoint of opts.endpoint) configs.push({ model, delay, agc, endpoint });
+      }
     }
   }
 
   console.log(`${files.length} recordings, ${totalSeconds.toFixed(0)} s of audio`);
+  console.log(`scored per ${unit} (${rate})${opts.unit === null ? ' — read off the references; --unit overrides' : ''}`);
   console.log(`${configs.length} configuration(s) × ${opts.runs} run(s) — roughly ${
     Math.ceil((totalSeconds * configs.length * opts.runs) / 60)
   } min of wallclock, since audio is replayed in real time.\n`);
 
   const rows = [];
   for (const config of configs) {
-    const label = `delay=${config.delay} agc=${config.agc ? 'on' : 'off'} endpoint=${config.endpoint}`;
+    const hint = languageHint(config.model, opts.lang);
+    const label =
+      `model=${config.model} delay=${config.delay} agc=${config.agc ? 'on' : 'off'} ` +
+      `endpoint=${config.endpoint}` +
+      (hint ? ` lang=${opts.lang.join('+')}` : '');
+    const firstDelta = [];
+    const flushToDone = [];
+    const endToDone = [];
+    let flushTimeouts = 0;
+    let hintRefusals = 0;
+    let failed = 0;
     let errors = 0;
     let refWords = 0;
     let namesExpected = 0;
@@ -446,56 +655,85 @@ async function main() {
       for (const file of files) {
         const pcm = config.agc ? applyAgc(file.pcm) : file.pcm;
         let hypothesis;
+        let latency;
         try {
-          hypothesis = await transcribe(pcm, { ...config, model: opts.model, apiKey });
+          const result = await transcribe(pcm, { ...config, lang: opts.lang, apiKey });
+          hypothesis = result.text;
+          latency = result.latency;
+          if (result.hintRefused) hintRefusals++;
         } catch (e) {
+          failed++;
           console.error(`  ! ${file.name} under ${label}: ${e.message}`);
           continue;
         }
-        const ref = words(file.reference);
-        const hyp = words(hypothesis);
+        if (latency.firstDelta !== null) firstDelta.push(latency.firstDelta);
+        flushToDone.push(...latency.flushToDone);
+        if (latency.endToDone !== null) endToDone.push(latency.endToDone);
+        flushTimeouts += latency.flushTimeouts;
+        const ref = tokens(file.reference, unit);
+        const hyp = tokens(hypothesis, unit);
         const distance = editDistance(ref, hyp);
         errors += distance;
         refWords += ref.length;
         if (opts.names.length > 0) {
-          const score = nameScore(file.reference, hypothesis, opts.names);
+          const score = nameScore(file.reference, hypothesis, opts.names, unit);
           namesExpected += score.expected;
           namesFound += score.found;
         }
         if (opts.verbose) {
-          console.log(`  ${file.name} [${label}] wer=${((distance / Math.max(1, ref.length)) * 100).toFixed(1)}%`);
+          console.log(`  ${file.name} [${label}] ${rate.toLowerCase()}=${((distance / Math.max(1, ref.length)) * 100).toFixed(1)}%`);
           console.log(`    ref: ${file.reference}`);
           console.log(`    hyp: ${hypothesis}`);
+          console.log(
+            `    first-delta=${latency.firstDelta ?? '—'} ms  ` +
+            `flush→done=[${latency.flushToDone.join(', ')}] ms  ` +
+            `end→done=${latency.endToDone ?? '—'} ms` +
+            (latency.flushTimeouts > 0 ? `  (${latency.flushTimeouts} flush(es) unanswered)` : ''),
+          );
         }
       }
     }
 
     const wer = refWords > 0 ? (errors / refWords) * 100 : NaN;
     const nameAccuracy = namesExpected > 0 ? (namesFound / namesExpected) * 100 : null;
-    rows.push({ label, wer, nameAccuracy, errors, refWords });
-    console.log(`${label}  →  WER ${wer.toFixed(2)}%${
+    const latencyText =
+      `first ${formatLatency(firstDelta)}  flush ${formatLatency(flushToDone)}  ` +
+      `end ${formatLatency(endToDone)} ms`;
+    // Things that make a row not mean what its label says.
+    const caveats = [];
+    if (hintRefusals > 0) caveats.push(`language hint refused ×${hintRefusals} — ran without`);
+    if (flushTimeouts > 0) caveats.push(`${flushTimeouts} flush(es) got no transcription.done`);
+    if (failed > 0) caveats.push(`${failed} file run(s) failed and are not scored`);
+    rows.push({ label, wer, nameAccuracy, errors, refWords, latencyText, caveats });
+    console.log(`${label}  →  ${rate} ${wer.toFixed(2)}%${
       nameAccuracy === null ? '' : `  names ${nameAccuracy.toFixed(0)}%`
-    }`);
+    }  |  ${latencyText}`);
+    for (const caveat of caveats) console.log(`    ! ${caveat}`);
   }
 
-  rows.sort((a, b) => a.wer - b.wer);
-  console.log('\n── ranked ──');
+  // A configuration where nothing was scored has no rate; it goes last.
+  rows.sort((a, b) => (Number.isNaN(a.wer) ? Infinity : a.wer) - (Number.isNaN(b.wer) ? Infinity : b.wer));
+  console.log('\n── ranked by ${rate} (latency: median/p90 ms) ──');
   for (const r of rows) {
     console.log(
       `  ${r.wer.toFixed(2).padStart(6)}%  ${r.label}` +
       `${r.nameAccuracy === null ? '' : `  (names ${r.nameAccuracy.toFixed(0)}%)`}` +
-      `  [${r.errors}/${r.refWords} words]`,
+      `  [${r.errors}/${r.refWords} ${unitPlural}]`,
     );
+    console.log(`           ${r.latencyText}${r.caveats.length > 0 ? `  ! ${r.caveats.join('; ')}` : ''}`);
   }
   console.log(
-    '\nA gap smaller than roughly 1 WER point on a set this size is noise, not\n' +
+    `\nA gap smaller than roughly 1 ${rate} point on a set this size is noise, not\n` +
     'a result — raise --runs or record more utterances before acting on one.',
   );
 }
 
 // Exported so the pure half — WAV reading, levelling, pause detection and the
 // scoring — can be exercised without a network or an API key.
-export { readWav, applyAgc, pauseOffsets, words, editDistance, nameScore, normalize };
+export {
+  readWav, applyAgc, pauseOffsets, words, chars, tokens, scoringUnit, editDistance, nameScore, normalize,
+  percentile, formatLatency, languageHint, isVoxtral3Model, isValidDelay, parseArgs, transcribe,
+};
 
 const invokedDirectly =
   process.argv[1] !== undefined &&

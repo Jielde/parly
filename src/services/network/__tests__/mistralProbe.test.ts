@@ -62,6 +62,13 @@ describe('createMistralProbe', () => {
     expect(ok).toBe(true);
   });
 
+  it('treats 402 as reachable (true) — a billing block is not a network problem', async () => {
+    useSettingsStore.setState({ mistralApiKey: 'sk-free-mode' });
+    mockFetch(async () => ({ status: 402 }));
+    const ok = await createMistralProbe()(3000);
+    expect(ok).toBe(true);
+  });
+
   it('treats 5xx as unreachable (false)', async () => {
     useSettingsStore.setState({ mistralApiKey: 'sk-ok' });
     mockFetch(async () => ({ status: 503 }));

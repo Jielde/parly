@@ -15,8 +15,9 @@
 // Hands-free (HF) mode:
 //   A single Voxtral WS (sessionMode) stays open across multiple utterances.
 //   Silero VAD fires speech_start / speech_end; the transcript is routed by its
-//   own language (audio tag as fallback — see routeUtterance) and dispatched
-//   through the existing Mistral → TTS pipeline.
+//   own language (audio tag as fallback, and only when it names one of the two
+//   conversation languages — see routeUtterance) and dispatched through the
+//   existing Mistral → TTS pipeline.
 //
 //   Everything about the person currently speaking lives on ONE object — see
 //   `Utterance`. That is deliberate, and it is the answer to how this file got
@@ -46,7 +47,7 @@
 //     hf-idle → hf-capturing → hf-flushing → hf-routing → hf-speaking
 //             ↑                                          |           |
 //             └──────────────── hf-cooldown (250 ms) ───┘           │
-//                               ← lang ∉ pair (discard) ────────────┘
+//                               ← script ∉ pair (discard) ──────────┘
 //
 // Why dependency-injection?
 //   The orchestrator owns the half-duplex lock and is the most error-prone
@@ -54,18 +55,30 @@
 //   Android TTS. Every collaborator is an interface.
 
 import { useConversationStore } from '../../store/conversationStore';
-import type { HfActivity } from '../../store/conversationStore';
+import type { HfActivity, NoticeKey } from '../../store/conversationStore';
 import type { PersonId } from '../../app/types';
 import { frameRms, publishAudioFrame, resetAudioLevel } from '../audio/audioLevelBus';
 import { decodePcm16, encodePcm16 } from '../audio/pcm';
 import { errorMessage, toError } from '../../app/errors';
 import { SpeechAgc } from '../audio/SpeechAgc';
 import { log } from '../log/logStore';
-import type { SegmentClose } from '../stt/VoxtralRealtimeClient';
+import {
+  DEFAULT_VOXTRAL_REALTIME_MODEL,
+  type SegmentClose,
+} from '../stt/VoxtralRealtimeClient';
 import { buildNameIndex, repairNames, type NameIndex } from '../stt/nameRepair';
 import { commonNamesFor } from '../../app/names';
 import { classifyError } from './errors';
-import { classifyPairText, writtenInScriptOf } from './textLangId';
+import {
+  routeHandsFreeStopped,
+  routeNotice,
+  isOwnerOnly,
+  routeNoVoice,
+  type NoticeMode,
+  type RoutedNotice,
+} from './notices';
+import { classifyPairText, foreignToPair, writtenInScriptOf } from './textLangId';
+import { joinUtterance, sameUtterance, spokenWeight } from './utteranceText';
 import { probeNetworkNow } from '../network/monitor';
 
 /** Tiny non-cryptographic ID generator. */
@@ -83,14 +96,24 @@ export interface AudioCapture {
   stopStreaming(): Promise<void>;
 }
 
+/** What a transcription session is opened with. The last two are hints: a
+ *  client is free to drop them (a model generation that takes none, a language
+ *  it cannot name), and nothing here may depend on them having been sent. */
+export interface VoxtralStartOptions {
+  readonly apiKey: string;
+  readonly model?: string;
+  readonly sessionMode?: boolean;
+  readonly targetStreamingDelayMs?: number;
+  /** The languages the audio can be in — one for a push-to-talk turn, both of
+   *  the pair for hands-free, where one socket hears both speakers. */
+  readonly languages?: readonly string[];
+  /** Names worth spelling right. */
+  readonly contextBias?: readonly string[];
+}
+
 export interface VoxtralLike {
   start(
-    options: {
-      apiKey: string;
-      model?: string;
-      sessionMode?: boolean;
-      targetStreamingDelayMs?: number;
-    },
+    options: VoxtralStartOptions,
     callbacks: {
       onPartial: (text: string) => void;
       onFinal: (text: string, language?: string) => void;
@@ -208,8 +231,8 @@ export interface OrchestratorConfig {
   /** Right context Voxtral buffers before committing words. Omitted means the
    *  client's own default (accurate). */
   readonly sttStreamingDelayMs?: number;
-  /** The people in this conversation — repaired towards in the transcript and
-   *  given to the translator as a glossary. */
+  /** The people in this conversation — repaired towards in the transcript,
+   *  given to the translator as a glossary, and to the transcriber as bias. */
   readonly people?: readonly string[];
 }
 
@@ -222,7 +245,7 @@ interface OrchestratorDeps {
   readonly conversationStore?: typeof useConversationStore;
 }
 
-const DEFAULT_STT_MODEL = 'voxtral-mini-transcribe-realtime-2602';
+const DEFAULT_STT_MODEL = DEFAULT_VOXTRAL_REALTIME_MODEL;
 /** PCM samples per VAD frame (512 @ 16 kHz = 32 ms). */
 const VAD_FRAME_SAMPLES = 512;
 /** Grace period between PTT release and mic stop. People release the disc ON
@@ -256,10 +279,17 @@ const HISTORY_TURNS_AS_CONTEXT = 3;
  * the same sentence with tidier punctuation, several hundred milliseconds
  * later. This is the fast path's whole justification, so keep it comfortably
  * above the jitter between two consecutive deltas.
+ *
+ * Every timing figure in this file was measured on device against the 2602
+ * generation. None has been re-measured on Voxtral Realtime 3.x, so they are
+ * carried over unchanged rather than retuned by guesswork.
  */
 const PARTIAL_SETTLED_MS = 140;
 /** Below this, a "settled" transcript is more plausibly a cough or a stray
- *  syllable than a finished sentence. Let the server decide those. */
+ *  syllable than a finished sentence. Let the server decide those. Compared
+ *  against spokenWeight, not length: counted in UTF-16 units, 「はい。」 is
+ *  shorter than "Yes." and every short Japanese, Chinese or Korean answer
+ *  took the slow path for it. */
 const FAST_PATH_MIN_CHARS = 4;
 /** Sentence-final punctuation, tolerating a closing quote or bracket after
  *  it. Voxtral punctuates its transcripts, which makes this the one piece of
@@ -296,14 +326,19 @@ type EarlyCloseOutcome = 'used' | 'empty' | 'none';
  * before the shortcuts stop insisting on strong text evidence.
  *
  * The strict gate exists to protect a second opinion: skipping the server's
- * final also skips its `transcription.language`, so a weak text vote might be
- * acting on evidence the tag would have overruled. Measured on device, Voxtral
- * returns no tag at all (`routedLanguage: null`, every turn) — at which point
- * the gate is guarding a fallback that never arrives, and refusing every
- * shortcut for nothing. Once the server has been silent about the language
- * this many times, a weak vote is accepted: it is exactly what routing falls
- * back to anyway when the tag is absent. A tag arriving resets the count and
- * strictness returns immediately.
+ * final also skips the language it reports with it, so a weak text vote might
+ * be acting on evidence the tag would have overruled. Measured on device, the
+ * 2602 generation returned no tag at all (`routedLanguage: null`, every turn)
+ * — at which point the gate is guarding a fallback that never arrives, and
+ * refusing every shortcut for nothing. Once the server has been silent about
+ * the language this many times, a weak vote is accepted: it is exactly what
+ * routing falls back to anyway when the tag is absent. A tag arriving resets
+ * the count and strictness returns immediately.
+ *
+ * Voxtral Realtime 3.x documents a tag (`audio_language`), which nobody has
+ * yet seen on a device. Both outcomes are this constant's ordinary cases: if
+ * it arrives the gate stays strict, and if it does not the count runs out
+ * exactly as it did before.
  */
 const UNTAGGED_UTTERANCES_TO_TRUST_TEXT = 2;
 
@@ -617,25 +652,6 @@ class Utterance {
   }
 }
 
-/**
- * Two transcripts are the same utterance if they carry the same words in the
- * same order. Punctuation, capitalisation and accents are exactly what the
- * server's final tends to tidy up, and none of them change the translation —
- * refusing to adopt over a comma would throw away the whole point. An added
- * or dropped word is a different sentence, and does not match.
- */
-function sameUtterance(a: string, b: string): boolean {
-  return foldForCompare(a) === foldForCompare(b);
-}
-
-/** Stitch a segment an early flush closed onto the words spoken after it.
- *  Either side may be empty, which is the common case both ways. */
-function joinUtterance(head: string, tail: string): string {
-  if (head.length === 0) return tail;
-  if (tail.length === 0) return head;
-  return `${head} ${tail}`;
-}
-
 /** The other language of the configured pair — the one a reply will be spoken
  *  in. Null when `lang` isn't in the pair at all, which means we don't know
  *  what comes next and should not guess. */
@@ -647,15 +663,6 @@ function otherOfPair(lang: string, a: string | null, b: string | null): string |
   return null;
 }
 
-function foldForCompare(s: string): string {
-  return s
-    .normalize('NFD')
-    .replace(/\p{M}+/gu, '')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
-}
-
 /** Final-transcript timeout scaled by how long the person actually spoke. */
 function finalTimeoutFor(speechMs: number): number {
   return (
@@ -663,10 +670,26 @@ function finalTimeoutFor(speechMs: number): number {
     Math.min(FINAL_EXTRA_TIMEOUT_CAP_MS, Math.round(speechMs * FINAL_TIMEOUT_SLOPE))
   );
 }
+/** How long the "again?" word stays beside the disc after an utterance that
+ *  could not be attributed. It was 600 ms, which nobody across a table can
+ *  read. Nothing waits on it: the machine is already listening again. */
+const HF_UNROUTED_HOLD_MS = 2_500;
+/** How long before a "no voice installed" notice may be shown again for the
+ *  same language. Once per process was once per several days on a phone that
+ *  keeps the app alive — long after the owner has forgotten the reason for
+ *  the silence. */
+const NO_VOICE_REMIND_MS = 10 * 60_000;
 /** Min interval between store writes driven by translation deltas. Deltas can
  *  arrive faster than the UI can usefully paint; one write per ~80 ms keeps
  *  text visibly streaming without hammering every subscriber. */
 const DELTA_WRITE_THROTTLE_MS = 80;
+/** How many times in a row hands-free reopens a transcription session that
+ *  dies without having heard anything, before it gives up and says so. Every
+ *  session — the first and each reconnected one — gets the same treatment;
+ *  the cap is only what stops a server that accepts and then drops every
+ *  connection from being retried for ever. Outages the phone knows about
+ *  (paused offline) are waited out and do not count. */
+const MAX_HF_RECONNECTS = 3;
 /** Hard cap on accumulated VAD samples (1 s @ 16 kHz). Prevents heap growth
  *  if the inferencer wedges and stops draining. */
 const MAX_VAD_BUFFER_SAMPLES = 16_000;
@@ -685,13 +708,31 @@ export class ConversationOrchestrator {
   private translationAbort: AbortController | null = null;
   private turnCompletionPromise: Promise<void> | null = null;
   private resolveTurnCompletion: (() => void) | null = null;
-  /** Target languages we've already shown the "no voice installed" notice
-   *  for — once per language per session is enough. */
-  private voiceNoticeShown = new Set<string>();
+  /** The turn `cancelTurn` is in the middle of stopping. Aborting a request
+   *  makes the translator (and the transcriber) report the abort as an error;
+   *  for this turn that report is the stop working, not a failure. */
+  private cancellingTurnId: string | null = null;
+  /** When the "no voice installed" notice was last shown for each target
+   *  language — once per conversation is enough, see NO_VOICE_REMIND_MS. */
+  private voiceNoticeShownAt = new Map<string, number>();
 
   // HF state
   private hfEnabled = false;
   private hfPaused = false;
+  /** True from the mode flipping to hands-free until the session is open.
+   *  A failure in that window belongs to `enableHandsFree`, not to the
+   *  reconnect path. */
+  private hfStarting = false;
+  /** The transcription socket died while paused offline. There is no point
+   *  reconnecting into no network, so the reconnect waits for the resume. */
+  private hfReconnectPending = false;
+  /** A reconnect is between its first line and its session opening. */
+  private hfReconnecting = false;
+  /** Reconnects since the session last proved it works (a partial arrived)
+   *  or the network came back — see MAX_HF_RECONNECTS. */
+  private hfReconnectStreak = 0;
+  /** Pending take-down of the "again?" word — see HF_UNROUTED_HOLD_MS. */
+  private hfUnroutedTimer: ReturnType<typeof setTimeout> | null = null;
   private hfState: HfState = 'hf-idle';
   private hfVadUnsub: (() => void) | null = null;
   private hfPairA: string | null = null;  // language code for person_a
@@ -767,6 +808,42 @@ export class ConversationOrchestrator {
   /** Update the API key / model. Safe to call between turns. */
   configure(config: OrchestratorConfig): void {
     this.config = config;
+  }
+
+  /** Put routed notices on the halves they were routed to. */
+  private post(routed: readonly RoutedNotice[]): void {
+    const store = this.store.getState();
+    for (const { to, notice } of routed) store.setNotice(to, notice);
+  }
+
+  /** Tell whoever can act on `key` — see `routeNotice`. */
+  private notify(key: NoticeKey, speakerId: PersonId | null, mode: NoticeMode): void {
+    this.post(routeNotice(key, speakerId, mode));
+  }
+
+  /**
+   * What every transcription session opens with, in one place so the three
+   * that open one (a push-to-talk turn, hands-free, its reconnect) cannot
+   * drift apart.
+   *
+   * `languages` is whatever is known about who can be speaking. The client
+   * decides what the model generation can actually be told and falls back to
+   * a session with no hints if the server refuses them, so a wrong guess here
+   * costs a round trip and never the turn.
+   */
+  private sttOptions(
+    cfg: OrchestratorConfig,
+    languages: readonly string[],
+    sessionMode: boolean,
+  ): VoxtralStartOptions {
+    return {
+      apiKey: cfg.apiKey,
+      model: cfg.sttModel ?? DEFAULT_STT_MODEL,
+      sessionMode,
+      targetStreamingDelayMs: cfg.sttStreamingDelayMs,
+      languages,
+      contextBias: cfg.people,
+    };
   }
 
   // ── Transcript repair and interpreter context ─────────────────────────────
@@ -865,7 +942,7 @@ export class ConversationOrchestrator {
     // Mic permission, lazily and in context (not fire-and-forget at launch).
     // If the system dialog appears, this press has physically ended under it,
     // so we never start recording on the same press — grant means the NEXT
-    // press works; denial gets a speaker-side notice with the fix.
+    // press works; denial gets a notice with the fix, on the owner's half.
     this.beginning = true;
     try {
       let granted: boolean;
@@ -876,9 +953,8 @@ export class ConversationOrchestrator {
       }
       if (!granted) {
         const nowGranted = await this.deps.audioCapture.requestPermission().catch(() => false);
-        if (!nowGranted) {
-          store.setNotice(args.speakerId, { key: 'micPermission', kind: 'info' });
-        }
+        // Whoever pressed, the permission is the owner's to grant.
+        if (!nowGranted) this.notify('micPermission', args.speakerId, 'ptt');
         return;
       }
     } finally {
@@ -923,11 +999,8 @@ export class ConversationOrchestrator {
 
     try {
       await this.deps.voxtral.start(
-        {
-          apiKey: cfg.apiKey,
-          model: cfg.sttModel ?? DEFAULT_STT_MODEL,
-          targetStreamingDelayMs: cfg.sttStreamingDelayMs,
-        },
+        // The disc that was pressed says which language this turn is in.
+        this.sttOptions(cfg, [args.sourceLang], false),
         {
           onPartial: (text) => this.handlePartial(id, text),
           onFinal: (text) => this.handleFinal(id, text),
@@ -985,6 +1058,10 @@ export class ConversationOrchestrator {
   async cancelTurn(): Promise<void> {
     if (this.state === 'idle') return;
     const id = this.activeTurnId;
+    // Marked before anything is aborted: the abort is answered at once, and
+    // while the microphone is still stopping, by 'Translation cancelled' on
+    // the turn's own onError — which would end it as a failed turn.
+    this.cancellingTurnId = id;
     try { this.translationAbort?.abort(); } catch { /* noop */ }
     try { await this.deps.audioCapture.stopStreaming().catch(() => {}); } catch { /* noop */ }
     try { this.deps.voxtral.cancel(); } catch { /* noop */ }
@@ -994,6 +1071,7 @@ export class ConversationOrchestrator {
       store.endTurn(id, { stage: 'done' });
       this.completeTurn(id);
     }
+    if (this.cancellingTurnId === id) this.cancellingTurnId = null;
   }
 
   // ── Hands-Free API ────────────────────────────────────────────────────────
@@ -1007,9 +1085,14 @@ export class ConversationOrchestrator {
    */
   async enableHandsFree(pairA: string, pairB: string): Promise<void> {
     if (this.hfEnabled) return;
-    if (this.state !== 'idle') throw new Error('Cannot enable hands-free during an active PTT turn');
-    if (!this.config?.apiKey) throw new Error('Orchestrator not configured (missing API key)');
-    if (!this.deps.vad) throw new Error('No VAD service configured');
+    if (this.state !== 'idle') {
+      throw this.handsFreeRefused('Cannot enable hands-free during an active PTT turn');
+    }
+    if (!this.config?.apiKey) {
+      throw this.handsFreeRefused('Orchestrator not configured (missing API key)');
+    }
+    const vad = this.deps.vad;
+    if (!vad) throw this.handsFreeRefused('No VAD service configured');
 
     // Mic permission, checked BEFORE anything flips to hands-free.
     // AudioRecord.start() without RECORD_AUDIO dies in native code — no JS
@@ -1026,11 +1109,9 @@ export class ConversationOrchestrator {
       granted = await this.deps.audioCapture.requestPermission().catch(() => false);
     }
     if (!granted) {
-      // The toggle isn't owned by either speaker — both readers see why
-      // hands-free didn't start, each in their own language.
-      const s = this.store.getState();
-      s.setNotice('person_a', { key: 'micPermission', kind: 'info' });
-      s.setNotice('person_b', { key: 'micPermission', kind: 'info' });
+      // The toggle isn't owned by either speaker, so both halves say
+      // something: the owner gets the fix, the guest that it is not theirs.
+      this.notify('micPermission', null, 'hf');
       return;
     }
 
@@ -1040,6 +1121,9 @@ export class ConversationOrchestrator {
     this.hfPairA = pairA;
     this.hfPairB = pairB;
     this.hfEnabled = true;
+    this.hfStarting = true;
+    this.hfReconnectPending = false;
+    this.hfReconnectStreak = 0;
     this.setHfState('hf-idle');
     this.vadBuffer = new Int16Array(0);
     this.hfFirstAudioLogged = false;
@@ -1060,8 +1144,51 @@ export class ConversationOrchestrator {
 
     log.info('[orch/hf] voices warming — switching UI to hands-free');
     const store = this.store.getState();
+    // Turning hands-free on is acting on whatever the last notice said, and
+    // starts a conversation in which a missing voice is worth saying again.
+    store.clearNotices();
+    this.voiceNoticeShownAt.clear();
     store.setMode('hf');
 
+    // The mode flips first so the control answers the tap at once, which
+    // means everything below can fail with the screen already saying
+    // hands-free. It used to stay that way — "Just speak." over a phone
+    // listening to nobody — so a failure here puts the mode back and says so.
+    try {
+      await this.openHandsFree(cfg, vad, pairA, pairB);
+    } catch (e) {
+      log.error('[orch/hf] could not start', toError(e));
+      this.hfStarting = false;
+      await this.dropHandsFree(errorMessage(e));
+      return;
+    }
+    this.hfStarting = false;
+    if (!this.hfEnabled) return;
+
+    log.info('[orch/hf] enabled — listening');
+  }
+
+  /**
+   * Hands-free was asked for and cannot even be tried. The caller still gets
+   * the error it always got; what is new is that both halves get a sentence,
+   * because from the table a control that ignores a tap is simply broken.
+   * The mode never left push-to-talk, so the wording is that mode's: the
+   * owner's fix for a missing key, "press and hold" for everything else.
+   */
+  private handsFreeRefused(reason: string): Error {
+    log.error(`[orch/hf] refused — ${reason}`);
+    const cause = classifyError(reason);
+    this.post(routeNotice(cause !== null && isOwnerOnly(cause) ? cause : 'generic', null, 'ptt'));
+    return new Error(reason);
+  }
+
+  /** Steps 1–4 of `enableHandsFree`. Throws if any of them cannot be done. */
+  private async openHandsFree(
+    cfg: OrchestratorConfig,
+    vad: VadLike,
+    pairA: string,
+    pairB: string,
+  ): Promise<void> {
     // 1. Init VAD (no-op on subsequent calls).
     //
     // Everything from here to "enabled — listening" is 60 ms of JS on a good
@@ -1070,7 +1197,7 @@ export class ConversationOrchestrator {
     // stretch leaving `enabling` as the last line in the log, which said only
     // that we got past the permission gate. The breadcrumbs are here so the
     // next one names the step.
-    await this.deps.vad.initialize();
+    await vad.initialize();
     log.info('[orch/hf] vad ready — starting capture');
 
     // 2. Start audio capture with dual routing. Stop first to guarantee a clean
@@ -1080,22 +1207,25 @@ export class ConversationOrchestrator {
     this.deps.audioCapture.startStreaming(this.hfOnAudio);
 
     // 3. Open persistent Voxtral session.
-    await this.deps.voxtral.start(
-      {
-        apiKey: cfg.apiKey,
-        model: cfg.sttModel ?? DEFAULT_STT_MODEL,
-        sessionMode: true,
-        targetStreamingDelayMs: cfg.sttStreamingDelayMs,
-      },
-      {
-        onPartial: (text) => this.handleHfPartial(text),
-        onFinal: () => { /* resolved via closeSegment — this is informational only */ },
-        onError: (err) => this.handleHfError(err),
-      },
-    );
+    try {
+      await this.deps.voxtral.start(
+        // One socket hears both speakers, so it is told both languages.
+        this.sttOptions(cfg, [pairA, pairB], true),
+        {
+          onPartial: (text) => this.handleHfPartial(text),
+          onFinal: () => { /* resolved via closeSegment — this is informational only */ },
+          onError: (err) => this.handleHfError(err),
+        },
+      );
+    } catch (e) {
+      throw new Error(`Voxtral handshake failed: ${errorMessage(e)}`);
+    }
+    // Switched off while the handshake was in the air: disableHandsFree has
+    // already torn everything down, and nothing may re-arm behind it.
+    if (!this.hfEnabled) return;
 
     // 4. Subscribe to VAD events.
-    this.hfVadUnsub = this.deps.vad.subscribe(
+    this.hfVadUnsub = vad.subscribe(
       () => this.handleHfSpeechStart(),
       (lastSpeechAt) => {
         const u = this.hfUtterance;
@@ -1107,11 +1237,25 @@ export class ConversationOrchestrator {
 
     // Reset RNN state so stale state from a previous session doesn't suppress
     // speech detection at the start of the new one.
-    this.deps.vad.resetState();
+    vad.resetState();
     // Always re-arm VAD on enable — disableHandsFree leaves it inactive.
-    this.deps.vad.setActive(true);
+    vad.setActive(true);
+  }
 
-    log.info('[orch/hf] enabled — listening');
+  /**
+   * Hands-free cannot go on — it never started, or its connection is gone
+   * and the one reconnect failed. Back to push-to-talk, and both halves are
+   * told: the discs growing back is not an explanation, and two people who
+   * are not touching the phone would otherwise keep talking to it.
+   */
+  private async dropHandsFree(reason: string): Promise<void> {
+    if (!this.hfEnabled) return;
+    // Synchronous up to its first await: the mode is 'ptt' before the notice
+    // that says "press and hold" appears.
+    const disabled = this.disableHandsFree();
+    this.post(routeHandsFreeStopped(classifyError(reason)));
+    probeNetworkNow();
+    await disabled;
   }
 
   /**
@@ -1129,14 +1273,18 @@ export class ConversationOrchestrator {
 
     this.hfPaused = false;
     this.hfEnabled = false;
+    this.hfStarting = false;
+    this.hfReconnectPending = false;
     this.setHfState('hf-idle');
 
     // 1. Clear UI state synchronously — UI is coherent before any await.
     const store = this.store.getState();
     store.setMode('ptt');
     store.setHfActiveSpeaker(null);
-    store.setHfUnroutedSpeaker(null);
+    this.clearHfUnrouted();
     store.setHfLive(null);
+    // Sentences that are only true of hands-free go with it.
+    store.clearNotices(['hfPaused', 'connectionDroppedHf', 'genericHf', 'didntCatchHf']);
 
     // Abort any translation still streaming for an HF turn — its onSentence
     // gate would abort eventually, but doing it here is immediate.
@@ -1178,7 +1326,9 @@ export class ConversationOrchestrator {
   /**
    * Pause hands-free without tearing down the session — used when the device
    * loses connectivity. Stops the mic and disarms VAD; keeps `hfEnabled=true`
-   * so the UI still reflects HF mode (with a "paused — offline" microcopy).
+   * so the UI still reflects HF mode, and puts the `hfPaused` notice on both
+   * halves: a flat wave does not say that the phone has stopped listening,
+   * nor that it will start again by itself.
    * Safe to call when already paused or when HF is not active.
    */
   async pauseHandsFree(): Promise<void> {
@@ -1190,6 +1340,7 @@ export class ConversationOrchestrator {
     this.endHfUtterance();
     resetAudioLevel();
     this.store.getState().setHfLive(null);
+    this.notify('hfPaused', null, 'hf');
     this.deps.vad?.setActive(false);
     try { await this.deps.audioCapture.stopStreaming(); } catch { /* noop */ }
   }
@@ -1197,6 +1348,11 @@ export class ConversationOrchestrator {
   /**
    * Resume hands-free after a pause — restarts audio capture with the same
    * dual routing and re-arms VAD. Safe to call when not paused.
+   *
+   * Never returns still paused. It used to, on a capture that would not
+   * restart, and the caller — which cannot tell — put the control back to
+   * its listening look over a dead microphone. If listening cannot be
+   * resumed, hands-free is dropped and both halves are told.
    */
   async resumeHandsFree(): Promise<void> {
     if (!this.hfEnabled || !this.hfPaused) return;
@@ -1206,10 +1362,19 @@ export class ConversationOrchestrator {
       this.deps.audioCapture.startStreaming(this.hfOnAudio);
     } catch (e) {
       log.error('[orch/hf] resume audio capture failed', toError(e));
-      // Leave paused so UI can offer a manual disable.
+      await this.dropHandsFree(`Audio capture failed: ${errorMessage(e)}`);
       return;
     }
     this.hfPaused = false;
+    this.hfReconnectStreak = 0;
+    this.store.getState().clearNotices(['hfPaused']);
+    if (this.hfReconnectPending) {
+      // The socket did not survive the outage. Reconnecting re-arms the VAD
+      // itself once the new session is open, or drops hands-free out loud.
+      this.hfReconnectPending = false;
+      await this.attemptHfReconnect();
+      return;
+    }
     this.deps.vad?.setActive(true);
   }
 
@@ -1340,7 +1505,7 @@ export class ConversationOrchestrator {
    *  the turn it would guess can still change, so it never triggers one. */
   private speculate(u: Utterance): void {
     const text = u.text();
-    if (text.length < FAST_PATH_MIN_CHARS) return;
+    if (spokenWeight(text) < FAST_PATH_MIN_CHARS) return;
     if (u.run !== null && sameUtterance(u.run.sourceText, text)) return;
     if (u.runCount >= MAX_SPECULATIONS_PER_UTTERANCE) return;
 
@@ -1366,7 +1531,7 @@ export class ConversationOrchestrator {
    */
   private inspect(u: Utterance, now: number): { text: string | null; blocked: FastPathBlock } {
     const text = u.text();
-    if (text.length < FAST_PATH_MIN_CHARS) return { text: null, blocked: 'no-transcript' };
+    if (spokenWeight(text) < FAST_PATH_MIN_CHARS) return { text: null, blocked: 'no-transcript' };
     if (!u.settled(now)) return { text: null, blocked: 'still-arriving' };
     const pairA = this.hfPairA;
     const pairB = this.hfPairB;
@@ -1524,6 +1689,13 @@ export class ConversationOrchestrator {
 
     const settled = this.inspect(u, Date.now()).text;
     if (settled === null || !CLOSED_THOUGHT_RE.test(settled)) return;
+    // Ending the turn early is the one use of a short transcript that cannot
+    // be taken back: the microphone is gated while the reply is read, so what
+    // the speaker says next is lost. `inspect` weighs 「はい。」 as enough to
+    // translate ahead on and to use once the hangover concedes; here the plain
+    // length still decides, as it always has, and a three-character answer
+    // waits out the hangover — where the translation is already in flight.
+    if (settled.length < FAST_PATH_MIN_CHARS) return;
     log.info('[orch/hf] early endpoint — transcript closed a sentence');
     // Cancel the hangover that would otherwise deliver a second ending.
     this.deps.vad?.endUtterance?.();
@@ -1620,8 +1792,19 @@ export class ConversationOrchestrator {
     const pairA = this.hfPairA;
     const pairB = this.hfPairB;
     if (!routing) {
-      // Mismatched/discarded — emit compact telemetry if we have pair context.
+      // Mismatched/discarded — say so, and emit compact telemetry, if we have
+      // pair context.
       if (pairA && pairB) {
+        log.info(`[orch/hf] unrouted utterance lang=${language ?? 'none'} text="${trimmed.slice(0, 30)}"`);
+        // Whose words they were: the half the live caption was on, when it
+        // got as far as choosing one. Otherwise it is anyone's guess, and
+        // the sentence goes to both halves rather than to the wrong one.
+        this.notify('didntCatch', u.side, 'hf');
+        // The one-word mark beside the disc needs a single side: failing a
+        // caption, whoever did not speak last (people alternate).
+        const lastDone = [...this.store.getState().turns].reverse().find(t => t.stage === 'done');
+        const guess: PersonId = lastDone?.speakerId === 'person_a' ? 'person_b' : 'person_a';
+        this.flashHfUnrouted(u.side ?? guess);
         log.info(
           `[hf_turn] ${JSON.stringify({
             kind: 'hf_turn',
@@ -1687,6 +1870,24 @@ export class ConversationOrchestrator {
     }
   }
 
+  /** Show the "again?" word beside one disc for HF_UNROUTED_HOLD_MS. It is
+   *  only a mark: listening has already resumed, and the next utterance does
+   *  not wait for it. */
+  private flashHfUnrouted(side: PersonId): void {
+    this.clearHfUnrouted();
+    this.store.getState().setHfUnroutedSpeaker(side);
+    this.hfUnroutedTimer = setTimeout(() => {
+      this.hfUnroutedTimer = null;
+      this.store.getState().setHfUnroutedSpeaker(null);
+    }, HF_UNROUTED_HOLD_MS);
+  }
+
+  private clearHfUnrouted(): void {
+    if (this.hfUnroutedTimer !== null) clearTimeout(this.hfUnroutedTimer);
+    this.hfUnroutedTimer = null;
+    this.store.getState().setHfUnroutedSpeaker(null);
+  }
+
   private routeUtterance(
     detectedLang: string | null,
     text: string,
@@ -1708,6 +1909,30 @@ export class ConversationOrchestrator {
     const b = primarySubtag(pairB);
 
     if (a !== b) {
+      if (foreignToPair(text, a, b)) {
+        // Written in an alphabet neither speaker uses: whatever was heard, it
+        // was not a sentence from this conversation. Asked first, because no
+        // tag outranks the words themselves. Latin text is never foreign in
+        // this sense — it is how a brand or a loanword comes back from any
+        // speaker ("YouTube" in a ja/ko room) — and goes on to be routed.
+        //
+        // This used to hang on the audio tag naming a third language, back
+        // when that tag never arrived on a device and the branch never ran.
+        // With a model that does send one, it would have dropped every short
+        // answer the tagger misheard — "Genial." tagged Catalan — on the word
+        // of the least reliable witness available. The script of the text is
+        // the same evidence push-to-talk already refuses a transcript on.
+        //
+        // Answering null is all that happens here — this is also asked about
+        // transcripts still being spoken (see speculate), and the feedback
+        // belongs to the turn that is actually dropped (see takeTurn).
+        return null;
+      }
+
+      // A tag is a vote only when it names one of the two languages in the
+      // room. Any other value is the tagger being wrong about a conversation
+      // whose languages are known — Catalan heard in Spanish is the standing
+      // example — and counts as no tag at all, not as a third verdict.
       const dl = detectedLang ? primarySubtag(detectedLang) : null;
       const audioVote: 'a' | 'b' | null = dl === a ? 'a' : dl === b ? 'b' : null;
 
@@ -1741,24 +1966,12 @@ export class ConversationOrchestrator {
           ? { speakerId: 'person_a', sourceLang: pairA, targetLang: pairB, kind }
           : { speakerId: 'person_b', sourceLang: pairB, targetLang: pairA, kind };
       }
-
-      if (detectedLang) {
-        // Audio says a language outside the pair AND the transcript claims
-        // neither side — discard with visual feedback on the side whose turn
-        // it likely was (alternate from last routed).
-        log.info(`[orch/hf] unrouted utterance lang=${detectedLang} text="${text.slice(0, 30)}"`);
-        const lastDone = [...store.turns].reverse().find(t => t.stage === 'done');
-        const flashSide: PersonId = lastDone?.speakerId === 'person_a' ? 'person_b' : 'person_a';
-        store.setHfUnroutedSpeaker(flashSide);
-        setTimeout(() => {
-          if (this.hfEnabled) store.setHfUnroutedSpeaker(null);
-        }, 600);
-        return null;
-      }
     }
 
     // No usable evidence (or ambiguous same-subtag pair) — alternate from
-    // last routed turn. First turn defaults to person_a.
+    // last routed turn. First turn defaults to person_a. A tag from outside
+    // the pair lands here too, and the guess is checked before it is spoken
+    // (see confirmDirection).
     const lastDone = [...store.turns].reverse().find(t => t.stage === 'done');
     if (lastDone?.speakerId === 'person_a') {
       return { speakerId: 'person_b', sourceLang: pairB, targetLang: pairA, kind: 'fallback' };
@@ -1788,7 +2001,7 @@ export class ConversationOrchestrator {
    * and the app reads the speaker their own words back. It is the failure the
    * routing rewrite was built to prevent, and it survives in exactly the case
    * routing has no evidence for — a short utterance the lexicon cannot place,
-   * on a device where the audio tag never arrives. "Genial." came back
+   * from a server that sent no usable audio tag. "Genial." came back
    * "Genial."
    *
    * So the guess is run first and read before it is shown. If it returned its
@@ -1901,6 +2114,8 @@ export class ConversationOrchestrator {
     if (flipped) store.setHfActiveSpeaker(speakerId);
 
     const id = turnId();
+    // A turn that routed answers the last "again?" better than its timer.
+    this.clearHfUnrouted();
     store.startTurn({
       id,
       speakerId,
@@ -1912,6 +2127,9 @@ export class ConversationOrchestrator {
       startedAt: Date.now(),
     });
     this.deps.tts.prewarm(targetLang);
+    // A turn dispatched as the pause landed: `startTurn` has just taken every
+    // notice down, and the pause is still true.
+    if (this.hfPaused) this.notify('hfPaused', null, 'hf');
 
     const abort = run.abort;
     this.hfTurnAbort = abort;
@@ -1923,6 +2141,7 @@ export class ConversationOrchestrator {
     let firstTtsStartAt: number | null = null;
     let firstAudioAt: number | null = null;
     let lastDeltaWriteAt = 0;
+    let failed = false;
 
     const sink: TranslationSink = {
       onFirstToken: (at) => {
@@ -1961,9 +2180,13 @@ export class ConversationOrchestrator {
         // turn ending as intended, not an error to alarm anyone with.
         if (this.hfSkipRequested) return;
         log.error('[orch/hf] translation error', err);
+        failed = true;
         store.endTurn(id, { stage: 'error', errorMessage: err.message });
         const key = classifyError(err.message);
-        if (key) store.setNotice(speakerId, { key, kind: 'error' });
+        // Paused offline, both halves already say why and that listening
+        // comes back by itself. "Please say it again" would replace that
+        // with an instruction nobody can follow, then leave nothing at all.
+        if (key && (!this.hfPaused || isOwnerOnly(key))) this.notify(key, speakerId, 'hf');
         probeNetworkNow();
       },
     };
@@ -1975,9 +2198,10 @@ export class ConversationOrchestrator {
     this.hfTurnAbort = null;
     const endAt = Date.now();
 
-    if (store.turns.find(t => t.id === id)?.stage !== 'error') {
-      store.endTurn(id, { stage: 'done' });
-    }
+    // Not read back from `store`: that is the state as it was before this
+    // turn existed, in which the turn is never found and so never 'error' —
+    // every failed hands-free turn was being put back to 'done' here.
+    if (!failed) store.endTurn(id, { stage: 'done' });
 
     // Structured HF turn telemetry. One emit per turn, and the only place the
     // latency budget is written down: every field is a segment of the wait
@@ -2049,6 +2273,8 @@ export class ConversationOrchestrator {
    * half is worse than a beat of silence.
    */
   private handleHfPartial(text: string): void {
+    // Words arriving are the session proving it works.
+    this.hfReconnectStreak = 0;
     const u = this.hfUtterance;
     if (!u || u.ended || !this.hfEnabled || this.hfPaused) return;
     if (this.hfState !== 'hf-capturing' && this.hfState !== 'hf-flushing') return;
@@ -2103,13 +2329,18 @@ export class ConversationOrchestrator {
 
   private handleHfError(err: Error): void {
     log.error('[orch/hf] Voxtral error', err);
-    if (!this.hfEnabled) return;
+    // While the session is still opening, `enableHandsFree` is waiting on
+    // the same failure and answers for it.
+    if (!this.hfEnabled || this.hfStarting) return;
     void this.attemptHfReconnect();
   }
 
   private async attemptHfReconnect(): Promise<void> {
     const cfg = this.config;
     if (!cfg || !this.hfEnabled) return;
+    // One dead socket is reported twice (its onError, and the segment close
+    // that was waiting on it): the second report joins the first reconnect.
+    if (this.hfReconnecting) return;
 
     // Pause VAD + drain buffer so stale frames don't trigger speech_start
     // against a half-open or freshly-reconnected session.
@@ -2119,33 +2350,63 @@ export class ConversationOrchestrator {
     this.store.getState().setHfLive(null);
     this.setHfState('hf-idle');
 
-    log.info('[orch/hf] reconnecting in 500 ms');
-    await new Promise<void>((r) => setTimeout(r, 500));
-    if (!this.hfEnabled) return;
+    if (this.hfPaused) {
+      // Offline: a reconnect now can only fail, and failing switches
+      // hands-free off for an outage it was built to wait out.
+      log.info('[orch/hf] reconnect deferred — paused offline');
+      this.hfReconnectPending = true;
+      return;
+    }
 
+    if (this.hfReconnectStreak >= MAX_HF_RECONNECTS) {
+      log.error(`[orch/hf] ${this.hfReconnectStreak} reconnects in a row heard nothing — disabling HF`);
+      void this.dropHandsFree('Voxtral handshake failed: session keeps closing');
+      return;
+    }
+    this.hfReconnectStreak++;
+
+    this.hfReconnecting = true;
     try {
-      await this.deps.voxtral.start(
-        {
-          apiKey: cfg.apiKey,
-          model: cfg.sttModel ?? DEFAULT_STT_MODEL,
-          sessionMode: true,
-          targetStreamingDelayMs: cfg.sttStreamingDelayMs,
-        },
-        {
-          onPartial: (text) => this.handleHfPartial(text),
-          onFinal: () => {},
-          onError: (err) => {
-            log.error('[orch/hf] reconnect failed, disabling HF', err);
-            void this.disableHandsFree();
+      log.info('[orch/hf] reconnecting in 500 ms');
+      await new Promise<void>((r) => setTimeout(r, 500));
+      if (!this.hfEnabled) return;
+      if (this.hfPaused) {
+        this.hfReconnectPending = true;
+        return;
+      }
+      const pair = this.hfPairA && this.hfPairB ? [this.hfPairA, this.hfPairB] : [];
+
+      try {
+        await this.deps.voxtral.start(
+          this.sttOptions(cfg, pair, true),
+          {
+            onPartial: (text) => this.handleHfPartial(text),
+            onFinal: () => {},
+            // The same answer as the first session's: a reconnected socket
+            // that dies is reconnected again, or waited for while offline.
+            onError: (err) => this.handleHfError(err),
           },
-        },
-      );
-      // Re-arm VAD only after the new session is open.
-      this.deps.vad?.setActive(true);
-      log.info('[orch/hf] reconnected');
-    } catch (e) {
-      log.error('[orch/hf] reconnect attempt failed', toError(e));
-      void this.disableHandsFree();
+        );
+        if (!this.hfEnabled) return;
+        // Re-arm VAD only after the new session is open — and only if the
+        // network did not go again meanwhile; the resume re-arms it then.
+        if (!this.hfPaused) this.deps.vad?.setActive(true);
+        log.info('[orch/hf] reconnected');
+      } catch (e) {
+        log.error('[orch/hf] reconnect attempt failed', toError(e));
+        if (this.hfPaused) {
+          // The network went while the session was opening: that is the
+          // outage being waited out, not a reason to stop.
+          this.hfReconnectPending = true;
+          return;
+        }
+        // Named for what it is, as the push-to-talk path does: whatever the
+        // socket said, a session that will not open is a connection failure
+        // unless the message itself says key or billing.
+        void this.dropHandsFree(`Voxtral handshake failed: ${errorMessage(e)}`);
+      }
+    } finally {
+      this.hfReconnecting = false;
     }
   }
 
@@ -2210,6 +2471,8 @@ export class ConversationOrchestrator {
 
   private handleFinal(turnId: string, finalText: string): void {
     if (turnId !== this.activeTurnId) return;
+    // A transcript landing on a turn that is being stopped starts nothing.
+    if (turnId === this.cancellingTurnId) return;
     void this.dispatchTranslation(turnId, this.repairTranscript(finalText)).catch((e) => {
       this.failTurn(turnId, `Pipeline error: ${errorMessage(e)}`);
     });
@@ -2226,7 +2489,7 @@ export class ConversationOrchestrator {
       // "Did it hear me?" must never be left open: an empty transcript gets
       // a quiet speaker-side notice instead of vanishing without a trace.
       store.endTurn(turnId, { sourceText: '', translatedText: '', stage: 'done' });
-      store.setNotice(args.speakerId, { key: 'didntCatch', kind: 'info' });
+      this.notify('didntCatch', args.speakerId, 'ptt');
       this.completeTurn(turnId);
       return;
     }
@@ -2248,7 +2511,7 @@ export class ConversationOrchestrator {
         `rather than translating it: ${JSON.stringify(trimmed.slice(0, 60))}`,
       );
       store.endTurn(turnId, { sourceText: '', translatedText: '', stage: 'done' });
-      store.setNotice(args.speakerId, { key: 'didntCatch', kind: 'info' });
+      this.notify('didntCatch', args.speakerId, 'ptt');
       this.completeTurn(turnId);
       return;
     }
@@ -2319,31 +2582,36 @@ export class ConversationOrchestrator {
     this.completeTurn(turnId);
   }
 
-  /** Once-per-language "no voice installed" notice, on the listener's half —
-   *  they're the one wondering why there is no audio. */
+  /** "No voice installed" notice: the owner is told what to install, the
+   *  listener why there is no audio — see `routeNoVoice`. Once per language
+   *  per conversation, not once per chunk. */
   private noteNoVoice(targetLang: string, listenerId: PersonId): void {
     const base = primarySubtag(targetLang);
-    if (this.voiceNoticeShown.has(base)) return;
-    this.voiceNoticeShown.add(base);
+    const shownAt = this.voiceNoticeShownAt.get(base);
+    const now = Date.now();
+    if (shownAt !== undefined && now - shownAt < NO_VOICE_REMIND_MS) return;
+    this.voiceNoticeShownAt.set(base, now);
     log.warn(`[orch] no TTS voice for ${targetLang} — text only`);
-    const store = this.store.getState();
-    store.setNotice(listenerId, { key: 'noVoice', kind: 'info', lang: targetLang });
+    this.post(routeNoVoice(targetLang, listenerId));
   }
 
   private failTurn(turnId: string, message: string): void {
     if (turnId !== this.activeTurnId) return;
-    // The raw message goes to the log; the store gets a NoticeKey rendered in
-    // the SPEAKER's language on their own half — they are the one person who
-    // can act (press again, check Settings), and the old behavior handed the
-    // raw English error to the listener instead.
+    // The reader stopped this turn: what the aborted request says about it
+    // is not a failure — `cancelTurn` ends it as 'done'.
+    if (turnId === this.cancellingTurnId) return;
+    // The raw message goes to the log; the store gets a NoticeKey, rendered
+    // in its reader's language on the half of whoever can act on it: the
+    // speaker when pressing again is the fix, the owner when it is the key,
+    // the account or the phone (`routeNotice`). The turn itself stays in the
+    // thread as an 'error' turn, sentence and all, and the store marks the
+    // speaker's half.
     log.error(`[orch] turn failed: ${message}`);
     const store = this.store.getState();
     store.endTurn(turnId, { stage: 'error', errorMessage: message });
     const key = classifyError(message);
     const speakerId = this.currentArgs?.speakerId;
-    if (key && speakerId) {
-      store.setNotice(speakerId, { key, kind: 'error' });
-    }
+    if (key && speakerId) this.notify(key, speakerId, 'ptt');
     // A failed online request is the strongest offline signal we get —
     // re-probe now instead of waiting out the 30 s cadence.
     probeNetworkNow();

@@ -47,12 +47,14 @@ export const color = {
   accentA:        '#FF8E76',  // peach — the canonical warm accent
   accentASoft:    'rgba(255,142,118,0.16)',
   accentARing:    'rgba(255,142,118,0.55)',
+  accentAEdge:    'rgba(255,142,118,0.38)',  // outline of the speaker's own lines
   accentAGlow:    'rgba(255,142,118,0.10)',
   accentAWhisper: 'rgba(255,142,118,0.045)',
 
   accentB:        '#A8B2FF',  // periwinkle — the canonical cool accent
   accentBSoft:    'rgba(168,178,255,0.16)',
   accentBRing:    'rgba(168,178,255,0.55)',
+  accentBEdge:    'rgba(168,178,255,0.38)',
   accentBGlow:    'rgba(168,178,255,0.10)',
   accentBWhisper: 'rgba(168,178,255,0.045)',
 
@@ -156,10 +158,10 @@ export const font = {
   // Hero — the main translated text in conversation. Even more breathing.
   displayHero: {
     fontFamily: sansFamily,
-    fontSize: 34,
-    lineHeight: 42,
+    fontSize: 24,
+    lineHeight: 32,
     fontWeight: '300' as const,
-    letterSpacing: -0.6,
+    letterSpacing: -0.4,
   },
   // Compact display — the hero voice for LONG translations. A minute of
   // speech at hero size turns the half into a wall; stepping down keeps a

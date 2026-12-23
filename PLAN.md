@@ -2,7 +2,9 @@
 
 App de traducción de conversaciones bidireccional. El teléfono se coloca tumbado entre dos personas; cada mitad de la pantalla está rotada 180° para que ambos lean al derecho. Half-duplex push-to-talk con STT streaming, traducción streaming y TTS OS-nativo — cada etapa empieza antes de que la anterior termine.
 
-Bring-your-own Mistral API key. La app guía a usuarios no técnicos a obtenerla en tres pasos en español plano la primera vez que abren Parly.
+Bring-your-own Mistral API key. La app guía a usuarios no técnicos a obtenerla en tres pasos en español plano la primera vez que abren Parly. La key es gratis de crear pero no de usar: el Free mode de Mistral no incluye uso de API (HTTP 402, código 2314) hasta activar pay-as-you-go con crédito prepago o un plan Pro/Max/Team — ver Fase 8.
+
+> **Estado del fork:** este fork migra el STT a Voxtral 3.1. El cliente se ha ejecutado contra la API real (sesión, pistas de idioma y flush legacy funcionan en 3.1) y la app se ha usado en un teléfono Android (francés ↔ japonés); los cambios más recientes solo han pasado los tests unitarios — ver Fase 8.
 
 ---
 
@@ -12,9 +14,9 @@ Bring-your-own Mistral API key. La app guía a usuarios no técnicos a obtenerla
 |------|-----------|
 | UI | React Native 0.84 (bare) + TypeScript, reanimated 4.3, safe-area-context |
 | Estado | Zustand 5 (inmutable) |
-| STT | Voxtral realtime via WebSocket — `wss://api.mistral.ai/v1/audio/transcriptions/realtime` (model `voxtral-mini-transcribe-realtime-2602`) |
+| STT | Voxtral realtime via WebSocket — `wss://api.mistral.ai/v1/audio/transcriptions/realtime` (model `voxtral-mini-transcribe-realtime-3-1`, $0.008/min; `voxtral-mini-transcribe-realtime-2602` sigue seleccionable — deprecado 2026-10-31, se retira 2027-04-30) |
 | Traducción | Mistral chat completions, streaming SSE — `mistral-small-latest` |
-| TTS | `react-native-tts` (voces OS-nativas, cache por idioma) |
+| TTS | `react-native-tts` (voces OS-nativas; la voz se elige por locale → offline → calidad, ver Fase 8) |
 | Captura audio | `react-native-audio-record` — PCM 16 kHz mono, base64 |
 | Secret storage | `react-native-keychain` — la API key solo viaja en `Authorization: Bearer …` a `api.mistral.ai` |
 | Tests | Jest 29, 63 verdes (orchestrator / Voxtral client / translator / network monitor) |
@@ -199,7 +201,7 @@ parly/
 - [x] **MistralTranslator** — `POST /v1/chat/completions` SSE con sentence-boundary chunking (regex multi-script, mín. 15 chars) para que TTS empiece antes de que termine la traducción. Tests: `MistralTranslator.test.ts`.
 - [x] **NativeTTSService** — wrapper de `react-native-tts` con tracking per-utterance (match `utteranceId` en `tts-finish` / `tts-cancel` / `tts-error`) y queue cap de 15 s.
 - [x] Singleton wiring en `orchestrator.ts`; `configure()` actualiza API key + modelo entre turnos sin recrear el orquestador.
-- [x] `validateMistralApiKey` via `GET /v1/models` con clasificación `ok` / `invalid` / `network` / `httpStatus`.
+- [x] `validateMistralApiKey` via `GET /v1/models` con clasificación `ok` / `invalid` / `network` / `httpStatus`. (Fase 8 añade `noApiAccess`.)
 - [x] `react-native-keychain` + `secureStorage.ts` para persistir la API key fuera del estado de Zustand.
 - [x] `NetworkMonitor` + `mistralProbe` con chip-pill `en línea` / `conectando` / `sin conexión`.
 - [x] Voxtral language hint, key validator inline, key prefix sanitization (commits `95d0eb0`, `e9b5b51`, `e907da0`).
@@ -328,12 +330,71 @@ parly/
 
 ---
 
+### Fase 8 — Fork: migración a Voxtral 3.1 — ✅ IMPLEMENTADA, VERIFICADA EN PARTE
+
+Escrita a partir de la documentación de Mistral y de su SDK. Pasan los tests unitarios, typecheck y lint. Después, `scripts/voxtral-multiturn-spike.mjs` se ejecutó contra la API real (3.1 con y sin pistas, y 2602: todo PASS, con voz real en francés y japonés) y la app se usó en un teléfono. `[x]` aquí significa "implementado y con tests"; lo comprobado en real se indica expresamente.
+
+**STT — `VoxtralRealtimeClient`**
+- [x] Modelo por defecto del cliente `voxtral-mini-transcribe-realtime-3-1` (publicado 2026-12-21, Public Preview, $0.008/min). Fijado, no `-latest`: ese alias aún apunta a 3.0 y un alias que se mueve cambia las transcripciones sin release.
+- [x] `voxtral-mini-transcribe-realtime-2602` se mantiene seleccionable (deprecado 2026-10-31, retirada 2027-04-30): es la única generación contra la que este cliente ha corrido de verdad.
+- [x] Ajuste persistido `sttModel` (Settings → *Speech recognition model*: "Voxtral Realtime 3.1 · recommended" / "Voxtral Realtime 2602 · retires 2027-04-30"). Se aplica al siguiente turno PTT o a la siguiente sesión manos libres. Un fichero de ajustes anterior al campo adopta el valor por defecto sin perder el resto.
+- [x] El orquestador pasa lo que sabe: PTT → el idioma del disco pulsado (fija la sesión); manos libres y su reconexión → el par; ambos → el glosario de nombres.
+- [x] `session.update` en 3.x lleva pistas de idioma — `language` (uno) o `languages` (2–5 candidatos) — y `context_bias` con el glosario de nombres (máx. 100). En 2602 no se envía nada de eso (`extra_forbidden`).
+- [x] Conservador a propósito: solo códigos de la lista publicada de Voxtral 3; si un idioma del par no está (o Mistral lo rechaza como candidato: `hi`, `ur`, `pa`, `mr`, `gu`), no se envía ninguna pista de idioma — fijar la sesión al otro transcribiría media conversación en el idioma equivocado.
+- [x] Una pista rechazada no cuesta el turno: el audio espera a `session.updated` (máx. 1 s) y un `session.update` rechazado se reintenta una vez sin pistas. Un delay inválido (no múltiplo de 80 entre 80 y 1200, ni 2400) se sustituye por 480.
+- [x] Eventos 3.x (`transcription.flush_done`, `turn.*`) reconocidos e ignorados.
+- [x] **Verificado contra la API real:** el `input_audio.flush` legacy sigue devolviendo `transcription.done` en 3.x con el socket abierto (el modo manos libres depende de ello).
+
+**Idiomas.** El párrafo de "trece idiomas" era de 2602. Para 3.x en tiempo real Mistral dice "46 languages and dialects" y **no publica la lista**. La lista publicada es la de transcripción de ficheros (54 idiomas): 29 de los 32 de Parly están; hebreo, urdu y suajili no. No se afirma más que eso.
+
+**Traducción — `MistralTranslator`**
+- [x] Chunking CJK: para destino `ja`/`zh`/`ko`, mínimo 8 caracteres (15 en el resto), `?`/`!` ASCII pegado a un carácter CJK cuenta como fin de frase, y corte suave en `、`/`，` a partir de 25 caracteres pendientes.
+- [x] Addenda de prompt: destino japonés → です/ます por defecto, solo escritura nativa, puntuación japonesa, nombres del glosario tal cual y otros nombres extranjeros en katakana; origen japonés → resolver el sujeto omitido por contexto sin inventarlo; equivalentes para chino y coreano.
+- [x] Plazos: 8 s al primer token, 8 s entre frames, 30 s al primer texto. Frames de error dentro del stream, `finish_reason` distinto de `stop` y respuestas vacías acaban en `onError` en vez de en silencio. Se descartan `thinking` y `<think>…</think>`.
+- [x] `reasoning_effort`: `none` en Small, `low` en Large 4 (rechaza `none`); un 400 se reintenta una vez sin el campo.
+
+**Key y facturación**
+- [x] El onboarding ya no dice "es gratis". Docs de Mistral: *"Free mode includes a monthly allowance for trying Vibe and Studio, but no API usage … Model requests made with these keys, such as chat completions, fail with HTTP status `402` (code `2314`)"*.
+- [x] `validateMistralApiKey`: tras `GET /v1/models` 200 pide un token de chat; un 402 devuelve el estado nuevo `noApiAccess` (línea *KEY HAS NO API ACCESS — ENABLE BILLING AT MISTRAL* + frase de ayuda allí donde se verifica una key — la sección CONNECTION, porque el onboarding se desmonta en cuanto hay key — y estado de key propio `noApiAccess`: la tarjeta deja de decir *Connected*, los discos siguen activos y la pantalla de conversación lo revalida en segundo plano). Solo un 402 falla la sonda; cualquier otra cosa deja la key como válida.
+- [x] `classifyError` reconoce el 402 y los códigos 2300–2314 (`isBillingBlocked`) y lo manda a `keyInvalid` ("abre Ajustes"), nunca a "se cortó la conexión".
+- [ ] Aviso propio en la superficie de conversación: requiere un `NoticeKey` nuevo en `conversationStore` y 32 traducciones.
+
+**TTS**
+- [x] `pickVoice`: ya no gana la primera voz instalada del idioma. Orden: locale esperado (`ja` → ja-JP, `pt` → pt-BR) → no requiere red → mayor calidad → id (desempate estable). Nunca cruza de idioma; el aviso de "sin voz" no cambia.
+
+**Scripts**
+- [x] `scripts/voxtral-multiturn-spike.mjs` — smoke test, **se ejecuta primero**: un socket, tres ciclos append → flush → done; `--model`, `--wav`, `--lang`, `--bias`, `--delay`; informa flush→done por enunciado y si las pistas se aceptaron; exit 0 solo si todo pasó con el socket abierto.
+- [x] `scripts/voxtral-wer-bench.mjs` — `--model a,b` como eje de la matriz, `--lang` como pista 3.x, y latencia mediana/p90 por configuración: `first` (primer chunk → primer delta), `flush` (cada flush → su done), `end` (último chunk → done final).
+
+**Verificación, en este orden** (con una key con uso de API activado):
+
+```bash
+export MISTRAL_API_KEY=…
+node scripts/voxtral-multiturn-spike.mjs                                    # 1. smoke test en 3.1
+node scripts/voxtral-multiturn-spike.mjs --wav ./bench-audio/NAME.wav --lang fr,ja --bias "Cycy,Gonzalo"
+node scripts/voxtral-multiturn-spike.mjs --model voxtral-mini-transcribe-realtime-2602   # referencia
+npm run bench:wer -- --dir ./bench-audio \
+  --model voxtral-mini-transcribe-realtime-3-1,voxtral-mini-transcribe-realtime-2602 --lang ja   # 2. CER (ja/zh/th; WER en el resto, --unit lo fuerza) + latencia
+npm test && npm run typecheck && npm run lint                               # 3.
+npm run android                                                             # 4. conversación real; leer [voxtral] y [hf_turn] en los logs
+```
+
+- [x] Spike en 3.1 con audio sintético y con voz real (francés y japonés): PASS, también en 2602.
+- [ ] Bench 3.1 vs 2602 con grabaciones propias (incluido japonés).
+- [ ] Conversación en dispositivo, PTT y manos libres; repetir las medidas de latencia de `docs/ARCHITECTURE.md`, que son todas de 2602.
+- [ ] Comprobar con una key en Free mode que el 402 se presenta como se ha supuesto (HTTP y WebSocket).
+
+---
+
 ## Riesgos
 
 | Riesgo | Severidad | Mitigación |
 |--------|-----------|------------|
 | Sin red durante conversación | Alto | `NetworkMonitor` + chip-pill, banners por turno; el orquestador falla cleanly y libera el lock |
 | API key inválida o cuota agotada | Alto | `validateMistralApiKey` en settings; banner Mom-tier explica re-generar |
+| Key sin acceso a la API (Free mode, HTTP 402) | Alto | La validación pide un token de chat y lo dice (`noApiAccess`); el onboarding ya no promete que es gratis |
+| Voxtral 3.1 no se comporta como dicen los docs (flush legacy, pistas) | Alto | Verificado con el spike contra la API real; se mantiene el reintento sin pistas y 2602 sigue seleccionable hasta 2027-04-30 |
+| Retirada de 2602 (2027-04-30) | Medio | 3.1 es el modelo por defecto del cliente; verificarlo antes de esa fecha |
 | Feedback loop mic / altavoz | Alto | Half-duplex estricto: el orquestador no abre el mic durante `speaking`; tail-silence 250 ms tras `tts-finish` |
 | Latencia variable (cloud) | Medio | Streaming end-to-end: primer audio ~beat tras release; prewarm TLS al iniciar la app + nudge en `onFirstToken` |
 | Voz OS faltante en idioma destino | Medio | El texto siempre se muestra; el pipeline no se bloquea si TTS no encuentra voz |
@@ -343,7 +404,7 @@ parly/
 
 ## Decisiones de diseño
 
-- **STT y traducción cloud, TTS on-device.** Voxtral cubre 30+ idiomas con calidad superior a un whisper-small bundleable; la traducción de Mistral en streaming permite que TTS hable la primera frase mientras llega la segunda. TTS OS-nativo evita instalación de modelos.
+- **STT y traducción cloud, TTS on-device.** Voxtral cubre la lista de la app con calidad superior a un whisper-small bundleable (3.x en tiempo real: "46 languages and dialects" según Mistral, lista no publicada); la traducción de Mistral en streaming permite que TTS hable la primera frase mientras llega la segunda. TTS OS-nativo evita instalación de modelos.
 - **Streaming end-to-end.** Voxtral WS streamea partials; Mistral SSE streamea tokens; TTS encola por frase. Primer audio ~50–150 ms tras release con TLS warm.
 - **Strict half-duplex state machine.** Mic y altavoz nunca a la vez. Lock release en un único punto auditable. Hard sequential states hacen que cada code path termine demostrablemente.
 - **WS fresca por turno.** Idle WS sufren timeouts opacos del servidor (30–90 s) y drops de cambio de red en mobile. TLS session reuse mantiene handshakes cálidos.

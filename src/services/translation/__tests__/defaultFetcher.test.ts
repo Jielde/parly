@@ -26,9 +26,11 @@ function stubXhr(): { constructed(): number } {
     open(): void {}
     setRequestHeader(): void {}
     send(): void {
-      // Immediately "complete" with an empty 200 so the promise settles.
+      // Immediately "complete" with a one-word 200 so the promise settles.
+      // Not an empty one: a completion with no text is an error now.
       this.readyState = 4;
       this.status = 200;
+      this.responseText = sseChunk('Vale.');
       this.onreadystatechange?.();
     }
     abort(): void {}

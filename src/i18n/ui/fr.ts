@@ -1,0 +1,214 @@
+// Français.
+
+import type { UiStrings } from './en';
+
+export const fr: UiStrings = {
+  appLanguage: {
+    title: "Langue de l'application",
+    system: 'Automatique',
+    systemDetail: 'Suit la langue du téléphone.',
+    current: (name) => `Langue de l'application : ${name}. Touchez pour changer.`,
+  },
+
+  pair: {
+    headline: 'Un traducteur en direct\npour deux voix.',
+    subhead:
+      'Choisissez une langue pour chaque personne. Vous pourrez changer l’une ou l’autre plus tard en touchant son nom dans la conversation.',
+    yourLanguage: 'Votre langue',
+    otherLanguage: 'Autre langue',
+    tapToChoose: 'Touchez pour choisir',
+    start: 'Commencer',
+    swap: 'Échanger les deux langues',
+    settings: 'réglages',
+    openSettings: 'Ouvrir les réglages',
+    cardFilled: (role, name) =>
+      `${role} : ${name}. Touchez pour changer, appui long pour effacer.`,
+    cardEmpty: (role) => `${role}. Touchez pour choisir.`,
+  },
+
+  picker: {
+    title: 'Choisir une langue',
+    searchPlaceholder: 'Rechercher une langue',
+    empty: 'Aucune langue ne correspond.',
+    suggested: 'Suggestions',
+    all: 'Toutes les langues',
+    close: 'Fermer la liste',
+    choose: (name) => `Choisir ${name}`,
+  },
+
+  settings: {
+    title: 'Réglages.',
+    subtitle: 'Votre compte Mistral, les prénoms utilisés et quelques options.',
+    welcomeTitle: 'Bienvenue.',
+    welcomeSubtitle: 'Préparons Parly en quatre petites étapes.',
+    account: 'Compte Mistral',
+    conversation: 'Conversation',
+    history: 'Historique',
+    advanced: 'Avancé',
+    advancedHint: 'Les choix recommandés conviennent à presque tout le monde.',
+    namesPlaceholder: 'Camille, Kenta',
+    namesLabel: 'Prénoms des personnes de la conversation',
+    namesHint:
+      'Facultatif. Écrivez les prénoms des personnes qui parlent, avec l’orthographe que vous voulez voir, séparés par des virgules. Les prénoms sont ce que la reconnaissance vocale comprend le plus mal : elle se corrige d’après cette liste.',
+    clearHistory: 'Effacer l’historique',
+    clearHistoryQuestion: 'Effacer toute la conversation ?',
+    clearHistoryDetail: 'Les deux moitiés de l’écran seront vidées. C’est définitif.',
+    clearHistoryConfirm: 'Effacer',
+    historyCleared: 'La conversation a été effacée.',
+    cancel: 'Annuler',
+    translation: 'Traduction',
+    translationChoices: {
+      'mistral-small-latest': 'Rapide (recommandé)',
+      'ministral-3b-latest': 'Le plus rapide, moins précis',
+      'mistral-large-latest': 'Le plus soigné, nettement plus lent',
+    },
+    listening: 'Écoute',
+    listeningChoices: {
+      accurate: 'Soignée (recommandé)',
+      fast: 'Réponses plus rapides',
+    },
+    listeningDetails: {
+      accurate: 'Attend un peu plus avant de fixer un mot.',
+      fast: 'Répond un peu plus tôt ; plus d’erreurs quand on parle vite.',
+    },
+    engine: 'Reconnaissance vocale',
+    engineCurrent: 'Version actuelle (recommandée)',
+    enginePrevious: 'Version précédente',
+    engineHint:
+      'Si la version actuelle vous comprend mal ou si le mode mains libres ne répond plus, essayez la précédente. Le changement s’applique dès la phrase suivante.',
+    retires: (date) => `disponible jusqu’au ${date}`,
+    logs: 'Ouvrir le journal de diagnostic',
+    logsHint:
+      'Un relevé technique de ce que l’application a fait. Utile à envoyer pour signaler un problème.',
+  },
+
+  key: {
+    cards: {
+      valid: {
+        title: 'Connecté à Mistral',
+        subtitle: 'Votre clé est conservée en sécurité sur ce téléphone.',
+      },
+      invalid: {
+        title: 'La clé ne fonctionne pas',
+        subtitle:
+          'Collez une nouvelle clé ci-dessous. L’ancienne est conservée tant que la nouvelle n’est pas vérifiée.',
+      },
+      noApiAccess: {
+        title: 'Le compte Mistral n’est pas encore utilisable',
+        subtitle: 'La clé est bonne. Activez la facturation chez Mistral, puis vérifiez à nouveau la clé.',
+      },
+      unvalidated: {
+        title: 'Clé enregistrée, pas encore vérifiée',
+        subtitle: 'Touchez « Vérifier la clé » pour confirmer qu’elle fonctionne.',
+      },
+    },
+    lines: {
+      checking: 'Vérification…',
+      ok: 'La clé fonctionne.',
+      malformed: 'Cela ne ressemble pas à une clé. Copiez-la de nouveau et collez-la en entier.',
+      invalid: 'Mistral a refusé cette clé. Créez-en une nouvelle et collez-la ici.',
+      noApiAccess: 'La clé est bonne, mais le compte n’a pas encore d’accès payant.',
+      network: 'Pas de connexion Internet. Réessayez une fois connecté.',
+      unknown: 'Mistral n’a pas répondu correctement. Réessayez dans une minute.',
+    },
+    check: 'Vérifier la clé',
+    change: 'Changer de clé',
+    editHint:
+      'Collez la nouvelle clé. La clé actuelle continue de fonctionner tant que la nouvelle n’est pas vérifiée.',
+    newKeyPlaceholder: 'Collez la nouvelle clé ici',
+    verifyAndReplace: 'Vérifier et remplacer',
+    keepCurrent: 'Garder la clé actuelle',
+    openKeys: 'Ouvrir la page des clés Mistral',
+    billingHelp:
+      'La clé est bonne, mais le compte Mistral associé n’a pas encore d’accès payant. Sur la page de facturation de Mistral, activez le paiement à l’usage (« pay-as-you-go ») et ajoutez un peu de crédit, ou choisissez une formule qui inclut l’usage de l’API, puis vérifiez à nouveau la clé.',
+    openBilling: 'Ouvrir la facturation Mistral',
+  },
+
+  onboarding: {
+    intro:
+      'Pour comprendre et traduire votre voix, Parly utilise un service d’intelligence artificielle appelé Mistral, avec votre propre compte. Créer le compte est gratuit, mais l’utiliser depuis une application ne l’est pas : Mistral demande une carte bancaire et un peu de crédit prépayé. Une conversation coûte environ un centime par minute.',
+    accountTitle: 'Créez votre compte Mistral',
+    accountBody:
+      'Touchez le bouton ci-dessous : le site de Mistral s’ouvre dans votre navigateur. Inscrivez-vous, ou connectez-vous si vous avez déjà un compte.',
+    accountButton: 'Ouvrir Mistral',
+    billingTitle: 'Ajoutez un peu de crédit',
+    billingBody:
+      'Sur la page de facturation, activez le paiement à l’usage (« pay-as-you-go ») et ajoutez un petit montant avec votre carte bancaire ; il suffit pour des heures de conversation. Sans cette étape, la clé ne fonctionnera pas.',
+    billingButton: 'Ouvrir la page de facturation',
+    keyTitle: 'Créez et copiez votre clé',
+    keyBody:
+      'Sur la page des clés, créez une nouvelle clé. Un long code s’affiche une seule fois : faites un appui long dessus et copiez-le en entier.',
+    keyButton: 'Ouvrir la page des clés',
+    pasteTitle: 'Collez-la ici',
+    placeholder: 'Collez votre clé ici',
+    pasteTip: 'Faites un appui long dans la case, puis touchez Coller.',
+    verify: 'Vérifier la clé',
+    allSet: 'Tout est prêt. Vous pouvez commencer à parler.',
+    start: 'Commencer à parler',
+  },
+
+  logs: {
+    title: 'Journal de diagnostic',
+    eyebrow: (count) => `Parly  ·  diagnostic  ·  ${count} entrées`,
+    empty: 'Aucune entrée pour le moment.',
+    share: 'Partager',
+    shareTitle: 'Journal de diagnostic Parly',
+    clear: 'Effacer le journal',
+    clearQuestion: 'Effacer tout le journal ?',
+    clearDetail: 'Si on vous a demandé de l’envoyer, partagez-le d’abord.',
+    clearConfirm: 'Effacer',
+  },
+
+  crash: {
+    title: 'Un problème est survenu.',
+    restart: 'Fermez l’application puis rouvrez-la pour continuer.',
+  },
+
+  banner: {
+    noKey: {
+      eyebrow: 'Avant de commencer',
+      body: 'Reliez Parly à votre compte Mistral.',
+      hint: 'Touchez ici, nous vous guidons pas à pas.',
+    },
+    invalid: {
+      eyebrow: 'Problème de connexion',
+      body: 'La clé ne fonctionne pas.',
+      hint: 'Touchez ici pour la corriger.',
+    },
+  },
+
+  languageNames: {
+    en: 'Anglais',
+    es: 'Espagnol',
+    fr: 'Français',
+    de: 'Allemand',
+    it: 'Italien',
+    pt: 'Portugais',
+    nl: 'Néerlandais',
+    ru: 'Russe',
+    uk: 'Ukrainien',
+    pl: 'Polonais',
+    cs: 'Tchèque',
+    el: 'Grec',
+    tr: 'Turc',
+    ar: 'Arabe',
+    he: 'Hébreu',
+    fa: 'Persan',
+    hi: 'Hindi',
+    bn: 'Bengali',
+    ur: 'Ourdou',
+    zh: 'Chinois',
+    ja: 'Japonais',
+    ko: 'Coréen',
+    vi: 'Vietnamien',
+    th: 'Thaï',
+    id: 'Indonésien',
+    sv: 'Suédois',
+    no: 'Norvégien',
+    da: 'Danois',
+    fi: 'Finnois',
+    ro: 'Roumain',
+    hu: 'Hongrois',
+    sw: 'Swahili',
+  },
+};

@@ -1,6 +1,7 @@
 // LanguageCard — large typographic card representing one speaker's slot.
 // Empty state shows a placeholder; filled state shows the endonym in big
-// type, the English name + emoji as supporting metadata.
+// type, the language's name in the app language + emoji as supporting
+// metadata.
 
 import React from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
@@ -11,6 +12,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { Text } from './Text';
 import { color, motion, radius, space } from '../theme';
+import { languageNameIn, useUi } from '../../i18n/ui';
 import type { Language } from '../../app/types';
 
 interface LanguageCardProps {
@@ -37,8 +39,9 @@ export function LanguageCard({
     opacity: 1 - 0.05 * press.value,
   }));
 
-  const filled = language !== null;
-  const roleLabel = role === 'partner' ? 'Other language' : 'Your language';
+  const ui = useUi();
+  const roleLabel = role === 'partner' ? ui.pair.otherLanguage : ui.pair.yourLanguage;
+  const name = language ? languageNameIn(ui, language.code) ?? language.name : null;
 
   return (
     <Pressable
@@ -52,42 +55,50 @@ export function LanguageCard({
       onLongPress={onClear}
       accessibilityRole="button"
       accessibilityLabel={
-        filled
-          ? `${roleLabel}: ${language!.name}. Tap to change, long-press to clear.`
-          : `${roleLabel}. Tap to choose.`
+        name !== null ? ui.pair.cardFilled(roleLabel, name) : ui.pair.cardEmpty(roleLabel)
       }>
       <Animated.View
         style={[
           styles.card,
-          filled ? styles.cardFilled : styles.cardEmpty,
-          filled && { borderColor: `${accent}38` },
+          language ? styles.cardFilled : styles.cardEmpty,
+          language && { borderColor: `${accent}38` },
           animatedStyle,
         ]}>
         <View style={styles.metaRow}>
-          <View style={[styles.dot, { backgroundColor: filled ? accent : color.fgGhost }]} />
-          <Text variant="caption" tone="fgFaint" style={styles.metaLabel}>
+          <View style={[styles.dot, { backgroundColor: language ? accent : color.fgFaint }]} />
+          {/* Whose card this is: said nowhere else, so it is not whispered. */}
+          <Text variant="caption" tone="fgMuted" style={styles.metaLabel}>
             {roleLabel.toUpperCase()}
           </Text>
         </View>
 
-        {filled ? (
+        {language ? (
           <View>
             <Text variant="displayLarge" tone="fg" style={styles.endonym}>
-              {language!.endonym}
+              {language.endonym}
             </Text>
             <View style={styles.subRow}>
-              <Text style={styles.emoji}>{language!.emoji}</Text>
-              <Text variant="bodySmall" tone="fgFaint">
-                {language!.name}
+              <Text style={styles.emoji}>{language.emoji}</Text>
+              <Text variant="bodySmall" tone="fgMuted">
+                {name}
               </Text>
               <Text variant="serifSmall" tone="fgGhost" style={styles.code}>
-                {language!.code.toLowerCase()}
+                {language.code.toLowerCase()}
               </Text>
             </View>
           </View>
         ) : (
-          <Text variant="displayLarge" tone="fgGhost" style={styles.placeholder}>
-            Tap to choose
+          // The first screen's one instruction. Same large light type as
+          // before, two tiers brighter; shrinks rather than wraps where the
+          // sentence is longer than English.
+          <Text
+            variant="displayLarge"
+            tone="fgMuted"
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.6}
+            style={styles.placeholder}>
+            {ui.pair.tapToChoose}
           </Text>
         )}
       </Animated.View>
@@ -107,7 +118,7 @@ const styles = StyleSheet.create({
   },
   cardEmpty: {
     backgroundColor: 'transparent',
-    borderColor: color.hairline,
+    borderColor: color.hairlineStrong,
   },
   cardFilled: {
     backgroundColor: color.surface1,

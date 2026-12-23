@@ -9,14 +9,21 @@
 //
 // Server → client events (we handle these):
 //   session.created            — must arrive before we send audio
+//   session.updated            — answers our session.update with what applied
 //   transcription.text.delta   — incremental partial text (payload.text)
-//   transcription.done         — final result (payload.text)
-//   transcription.language     — language detected (payload.language)
+//   transcription.done         — final result (payload.text, payload.language)
+//   transcription.language     — language detected (payload.audio_language)
 //   transcription.segment      — emitted but ignored today
-//   error                      — fatal; payload.error.{message,code}
+//   transcription.flush_done   — 3.x answer to input_audio.flush_now; we never
+//                                send that, so it is recognised and ignored
+//   turn.*                     — 3.x turn detection; off unless asked for,
+//                                recognised and ignored
+//   error                      — payload.error.{message,code}. Fatal, except a
+//                                rejected session.update (see start())
 //
 // Client → server messages:
-//   session.update             — optional audio_format + delay config
+//   session.update             — audio_format + delay; on 3.x models also the
+//                                language hint(s) and context_bias
 //   input_audio.append         — base64 PCM chunk, any size
 //   input_audio.flush          — force transcription of buffered audio
 //   input_audio.end            — signal end-of-utterance
@@ -52,7 +59,22 @@ import { isSendableKey } from '../auth/validateApiKey';
 import { log } from '../log/logStore';
 
 const ENDPOINT = 'wss://api.mistral.ai/v1/audio/transcriptions/realtime';
-const DEFAULT_MODEL = 'voxtral-mini-transcribe-realtime-2602';
+// Pinned, not `-latest`: that alias still points at 3.0, and an alias that
+// moves under a shipped app changes its transcripts without a release.
+export const VOXTRAL_REALTIME_3_1 = 'voxtral-mini-transcribe-realtime-3-1';
+/** Deprecated 2026-10-31, retires 2027-04-30. Kept selectable as the one
+ *  generation this client was actually run against. */
+export const VOXTRAL_REALTIME_LEGACY = 'voxtral-mini-transcribe-realtime-2602';
+export const DEFAULT_VOXTRAL_REALTIME_MODEL = VOXTRAL_REALTIME_3_1;
+
+/** Whether a model takes the 3.x session schema (language hints, context
+ *  bias). The legacy generation answers any extra session field with a
+ *  Pydantic extra_forbidden error, so this gates what session.update carries.
+ *  `voxtral-mini-transcribe-realtime-latest` is a 3.x alias;
+ *  `voxtral-mini-realtime-latest` is the legacy one and does not match. */
+export function isVoxtral3Model(model: string): boolean {
+  return /^voxtral-mini-transcribe-realtime-(?:3(?:-\d+)?|latest)$/.test(model);
+}
 const SAMPLE_RATE = 16_000;
 // 4 s, not 8: on a degraded network nobody is still holding the disc at
 // 8 seconds — fail fast into the speaker-side retry notice instead.
@@ -78,6 +100,106 @@ export const STREAMING_DELAY_ACCURATE_MS = 480;
 export const STREAMING_DELAY_FAST_MS = 320;
 export const TARGET_STREAMING_DELAY_MS = STREAMING_DELAY_ACCURATE_MS;
 
+/** The documented values: a multiple of 80 from 80 to 1200, or 2400. Anything
+ *  else comes back as an `error` event, which would cost the whole
+ *  session.update — language hints included. */
+export function isValidStreamingDelayMs(ms: number): boolean {
+  if (!Number.isInteger(ms)) return false;
+  return ms === 2400 || (ms >= 80 && ms <= 1200 && ms % 80 === 0);
+}
+
+// The codes Mistral's languages page lists for Voxtral 3 transcription. The
+// realtime model is documented as "46 languages and dialects" without the list
+// being published, so this is the closest documented set; a code the realtime
+// model turns out not to take is what the retry in start() is for.
+const HINTABLE_LANGUAGES: ReadonlySet<string> = new Set([
+  'ar', 'bn', 'bg', 'my', 'yue', 'ca', 'zh', 'cs', 'da', 'nl', 'en', 'et', 'tl',
+  'fi', 'fr', 'de', 'el', 'gu', 'hi', 'hu', 'is', 'id', 'it', 'ja', 'kn', 'km',
+  'ko', 'lv', 'lt', 'lb', 'mk', 'ms', 'ml', 'mt', 'mr', 'no', 'or', 'fa', 'pl',
+  'pt', 'pa', 'ro', 'ru', 'sr', 'sk', 'sl', 'es', 'sv', 'ta', 'te', 'th', 'tr',
+  'uk', 'vi',
+]);
+/** Documented as rejected in `languages` (still fine as a single `language`). */
+const NOT_ALLOWED_AS_CANDIDATE: ReadonlySet<string> = new Set(['hi', 'ur', 'pa', 'mr', 'gu']);
+const MAX_CANDIDATE_LANGUAGES = 5;
+// 3.x documents no entry limit — entries share the 64K context window with the
+// audio and an overflow is an error, not a truncation. 100 was the documented
+// cap of the previous generation and is far more names than a conversation has.
+const MAX_CONTEXT_BIAS_ENTRIES = 100;
+
+/** The optional half of a 3.x session.update, already in wire form. */
+export interface SessionHints {
+  readonly language?: string;
+  readonly languages?: readonly string[];
+  readonly context_bias?: readonly string[];
+}
+
+function distinct(values: readonly string[]): string[] {
+  return [...new Set(values)];
+}
+
+/**
+ * What a session.update may carry beyond audio format and delay, or null when
+ * that is nothing.
+ *
+ * Hints are dropped silently rather than sent on the chance: a hint the server
+ * refuses costs a round trip at best, and a wrong one is worse than none. In
+ * particular two speakers with one unhintable language get NO hint — pinning
+ * the session to the other one would transcribe half the conversation in the
+ * wrong language.
+ */
+export function sessionHintsFor(
+  model: string,
+  languages: readonly string[] = [],
+  contextBias: readonly string[] = [],
+): SessionHints | null {
+  if (!isVoxtral3Model(model)) return null;
+
+  // Region subtags are not accepted ('pt-BR' → 'pt').
+  const codes = distinct(
+    languages.map((tag) => tag.trim().toLowerCase().split(/[-_]/)[0] ?? '').filter(Boolean),
+  );
+  const allKnown = codes.every((code) => HINTABLE_LANGUAGES.has(code));
+  let language: string | undefined;
+  let candidates: readonly string[] | undefined;
+  if (allKnown && codes.length === 1) {
+    language = codes[0];
+  } else if (
+    allKnown &&
+    codes.length >= 2 &&
+    codes.length <= MAX_CANDIDATE_LANGUAGES &&
+    !codes.some((code) => NOT_ALLOWED_AS_CANDIDATE.has(code))
+  ) {
+    candidates = codes;
+  }
+
+  const bias = distinct(contextBias.map((entry) => entry.trim()).filter(Boolean))
+    .slice(0, MAX_CONTEXT_BIAS_ENTRIES);
+
+  if (language === undefined && candidates === undefined && bias.length === 0) return null;
+  return {
+    language,
+    languages: candidates,
+    context_bias: bias.length > 0 ? bias : undefined,
+  };
+}
+
+function describeHints(hints: SessionHints): string {
+  const parts: string[] = [];
+  if (hints.language !== undefined) parts.push(`language=${hints.language}`);
+  if (hints.languages !== undefined) parts.push(`languages=${hints.languages.join(',')}`);
+  if (hints.context_bias !== undefined) parts.push(`context_bias=${hints.context_bias.length}`);
+  return parts.join(' ');
+}
+
+// How long a session that sent hints waits for session.updated before taking
+// audio anyway. The settings lock at the first audio chunk, so the hints' fate
+// has to be known first — but a server that never acknowledges must cost a
+// beat, not the turn.
+const SESSION_ACK_TIMEOUT_MS = 1_000;
+// The one error the docs spell out as "rejected, session carries on".
+const SESSION_LOCKED_ERROR = /session fields cannot be changed/i;
+
 export type StreamingState = 'idle' | 'connecting' | 'streaming' | 'ending' | 'closed';
 
 /** A server frame worth looking at, or null. Unreadable frames and binary ones
@@ -92,6 +214,8 @@ function errorFrameMessage(error: JsonValue | undefined): string {
   if (isJsonObject(error)) {
     const message = asText(error.message);
     if (message !== undefined) return message;
+    // Validation errors carry an object here, not a string.
+    if (isJsonObject(error.message)) return `Voxtral error: ${JSON.stringify(error.message)}`;
     const code = error.code;
     if (isString(code) || isNumber(code)) return `Voxtral error (code=${code})`;
   }
@@ -126,6 +250,13 @@ export interface StreamingStartOptions {
   /** Right context the server buffers before committing words. Defaults to
    *  STREAMING_DELAY_ACCURATE_MS — see that constant for what it costs. */
   readonly targetStreamingDelayMs?: number;
+  /** The languages this audio can be in, when known (BCP 47; the region is
+   *  dropped). One pins the session to it, two to five narrow detection to
+   *  them. 3.x models only, and only codes documented as supported — anything
+   *  else is left out and the model detects on its own. */
+  readonly languages?: readonly string[];
+  /** Names and terms to spell right (`context_bias`). 3.x models only. */
+  readonly contextBias?: readonly string[];
 }
 
 /** Voxtral speaks JSON text frames; a binary frame is not part of the protocol
@@ -194,6 +325,23 @@ export class VoxtralRealtimeClient {
    *  the session.created handler drains the queue and immediately sends
    *  flush + end so the turn completes normally. */
   private flushOnReady = false;
+  /** A session.update carrying hints is out and nothing has answered it yet.
+   *  Audio waits on that answer — session fields lock at the first chunk, so a
+   *  refusal after it could no longer be retried without them — and while it
+   *  is outstanding an `error` is the server refusing the hints, not the
+   *  session dying. */
+  private hintsUnanswered = false;
+  /** Hints were refused once on this connection attempt; the one same-socket
+   *  retry without them is spent. */
+  private hintsDropped = false;
+  /** The one reconnect without hints is spent. Kept apart from hintsDropped:
+   *  a server that refuses the hints and then hangs up spends the same-socket
+   *  retry on a dying socket, and still has to get its reconnect. */
+  private reopened = false;
+  private ackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Event types already reported as unknown — once each, for the life of the
+   *  client, so a new server event shows up in the log without flooding it. */
+  private readonly unknownEventsSeen = new Set<string>();
   /** Resolvers waiting for this connection to finish (transcription.done or
    *  any terminal cleanup). Resolved from the event handlers — no polling. */
   private finalWaiters: Array<() => void> = [];
@@ -231,12 +379,25 @@ export class VoxtralRealtimeClient {
     this.detectedLanguage = undefined;
     this.sessionReady = false;
     this.sessionMode = options.sessionMode ?? false;
-    this.targetStreamingDelayMs =
-      options.targetStreamingDelayMs ?? STREAMING_DELAY_ACCURATE_MS;
+    this.targetStreamingDelayMs = STREAMING_DELAY_ACCURATE_MS;
+    const requestedDelay = options.targetStreamingDelayMs;
+    if (requestedDelay !== undefined) {
+      if (isValidStreamingDelayMs(requestedDelay)) {
+        this.targetStreamingDelayMs = requestedDelay;
+      } else {
+        log.warn(
+          `[voxtral] delay ${requestedDelay} ms is not one the API takes — ` +
+            `using ${STREAMING_DELAY_ACCURATE_MS}`,
+        );
+      }
+    }
     this.preSessionChunkQueue = [];
     this.flushOnReady = false;
+    this.hintsUnanswered = false;
+    this.hintsDropped = false;
+    this.reopened = false;
 
-    const model = options.model ?? DEFAULT_MODEL;
+    const model = options.model ?? DEFAULT_VOXTRAL_REALTIME_MODEL;
     const url = `${ENDPOINT}?model=${encodeURIComponent(model)}`;
     // Refused here rather than passed to the socket: a header value the
     // platform rejects is raised from inside its own networking layer, where
@@ -246,21 +407,13 @@ export class VoxtralRealtimeClient {
       throw new Error('That API key cannot be used — check it in Settings.');
     }
     const headers = { Authorization: `Bearer ${options.apiKey.trim()}` };
+    const requestedHints = sessionHintsFor(model, options.languages, options.contextBias);
 
     log.info(
       `[voxtral] connecting model=${model} sessionMode=${this.sessionMode} ` +
-        `delay=${this.targetStreamingDelayMs}ms`,
+        `delay=${this.targetStreamingDelayMs}ms` +
+        (requestedHints ? ` ${describeHints(requestedHints)}` : ''),
     );
-
-    let ws: WebSocketLike;
-    try {
-      ws = this.wsFactory(url, headers);
-    } catch (e) {
-      log.error('[voxtral] WebSocket constructor threw', toError(e));
-      this.state = 'closed';
-      throw new Error(`Failed to construct WebSocket: ${String(e)}`);
-    }
-    this.ws = ws;
 
     return new Promise<void>((resolve, reject) => {
       this.handshakeReject = reject;
@@ -272,158 +425,281 @@ export class VoxtralRealtimeClient {
         this.handshakeReject = null;
         fn();
       };
+      const fail = (err: Error) => settle(() => { this.cleanup(); reject(err); });
 
+      // One budget for the whole handshake, retry without hints included.
       this.handshakeTimer = setTimeout(() => {
         if (gen !== this.generation) return;
-        settle(() => {
-          this.cleanup();
-          reject(new Error('Voxtral WebSocket handshake timeout'));
-        });
+        fail(new Error('Voxtral WebSocket handshake timeout'));
       }, HANDSHAKE_TIMEOUT_MS);
 
-      ws.onopen = () => {
-        if (gen !== this.generation) return;
-        log.info('[voxtral] onopen — sending session.update');
-        // Voxtral's session schema accepts audio_format and
-        // target_streaming_delay_ms, and nothing else — extra fields come back
-        // as a Pydantic extra_forbidden error. In particular there is no
-        // language hint and no vocabulary biasing on this socket; those exist
-        // only on the HTTP transcription endpoint, which wants a finished file.
-        // That is the reason names are repaired downstream (see nameRepair)
-        // rather than asked for here.
-        //
-        // The delay is sent in BOTH modes now. Push-to-talk used to leave it to
-        // the server default, which meant the two modes transcribed under
-        // different conditions and neither was written down anywhere.
-        const session = {
-          audio_format: { encoding: 'pcm_s16le', sample_rate: SAMPLE_RATE },
-          target_streaming_delay_ms: this.targetStreamingDelayMs,
-        };
+      // `hints` is what THIS socket asks for: the requested ones on the first
+      // attempt, null on the reconnect that follows a refusal.
+      const open = (hints: SessionHints | null): void => {
+        let ws: WebSocketLike;
         try {
-          ws.send(JSON.stringify({ type: 'session.update', session }));
+          ws = this.wsFactory(url, headers);
         } catch (e) {
-          log.error('[voxtral] session.update send failed', toError(e));
-          settle(() => {
-            this.cleanup();
-            reject(new Error(`Failed to send session.update: ${String(e)}`));
-          });
+          log.error('[voxtral] WebSocket constructor threw', toError(e));
+          fail(new Error(`Failed to construct WebSocket: ${String(e)}`));
+          return;
         }
-      };
+        this.ws = ws;
+        let hintsSent = false;
+        let createdSeen = false;
 
-      ws.onmessage = (ev) => {
-        if (gen !== this.generation) return;
-        const frame = parseFrame(ev.data);
-        if (!frame) return;
+        const sendSessionUpdate = (carried: SessionHints | null): boolean => {
+          // The legacy generation's session schema is audio_format and
+          // target_streaming_delay_ms and nothing else — extra fields come
+          // back as a Pydantic extra_forbidden error. 3.x adds a language hint
+          // (`language`, or `languages` for 2-5 candidates) and vocabulary
+          // biasing (`context_bias`), which is what sessionHintsFor() decides.
+          // Nothing here was ever run against the live 3.x service, so the
+          // hints are sent as a request the server may refuse: see
+          // dropHints() below. Names are still repaired downstream (see
+          // nameRepair) — the bias is a first line, not a replacement.
+          //
+          // The delay is sent in BOTH modes now. Push-to-talk used to leave it
+          // to the server default, which meant the two modes transcribed under
+          // different conditions and neither was written down anywhere.
+          //
+          // Absent hints are undefined, which JSON.stringify leaves out.
+          const session = {
+            audio_format: { encoding: 'pcm_s16le', sample_rate: SAMPLE_RATE },
+            target_streaming_delay_ms: this.targetStreamingDelayMs,
+            language: carried?.language,
+            languages: carried?.languages,
+            context_bias: carried?.context_bias,
+          };
+          try {
+            ws.send(JSON.stringify({ type: 'session.update', session }));
+          } catch (e) {
+            log.error('[voxtral] session.update send failed', toError(e));
+            fail(new Error(`Failed to send session.update: ${String(e)}`));
+            return false;
+          }
+          this.hintsUnanswered = carried !== null;
+          return true;
+        };
 
-        if (frame.type === 'session.created' || frame.type === 'session.updated') {
-          if (!this.sessionReady) {
-            this.sessionReady = true;
-            this.state = 'streaming';
-            // Drain any chunks queued during handshake.
-            const queued = this.preSessionChunkQueue;
-            this.preSessionChunkQueue = [];
-            for (const chunk of queued) this.sendAudioChunk(chunk);
-            settle(() => resolve());
-            // PTT was already released while we were connecting — the whole
-            // utterance is the queue we just drained. Flush it now so the
-            // quick-release turn transcribes instead of being discarded.
-            if (this.flushOnReady) {
-              this.flushOnReady = false;
-              this.state = 'ending';
-              try {
-                ws.send(JSON.stringify({ type: 'input_audio.flush' }));
-                ws.send(JSON.stringify({ type: 'input_audio.end' }));
-              } catch (e) {
-                this.callbacks?.onError(new Error(`Failed to signal end: ${String(e)}`));
-                this.cleanup();
+        const becomeReady = () => {
+          if (this.sessionReady) return;
+          this.clearAckTimer();
+          this.sessionReady = true;
+          this.state = 'streaming';
+          // Drain any chunks queued during handshake.
+          const queued = this.preSessionChunkQueue;
+          this.preSessionChunkQueue = [];
+          for (const chunk of queued) this.sendAudioChunk(chunk);
+          settle(() => resolve());
+          // PTT was already released while we were connecting — the whole
+          // utterance is the queue we just drained. Flush it now so the
+          // quick-release turn transcribes instead of being discarded.
+          if (this.flushOnReady) {
+            this.flushOnReady = false;
+            this.state = 'ending';
+            try {
+              ws.send(JSON.stringify({ type: 'input_audio.flush' }));
+              ws.send(JSON.stringify({ type: 'input_audio.end' }));
+            } catch (e) {
+              this.callbacks?.onError(new Error(`Failed to signal end: ${String(e)}`));
+              this.cleanup();
+            }
+          }
+        };
+
+        // Hold audio until the server has answered the update, but not for
+        // ever: past the timeout the session runs on whatever applied.
+        const awaitAnswer = () => {
+          this.clearAckTimer();
+          this.ackTimer = setTimeout(() => {
+            if (gen !== this.generation) return;
+            this.ackTimer = null;
+            log.warn(
+              `[voxtral] no session.updated after ${SESSION_ACK_TIMEOUT_MS} ms — sending audio anyway`,
+            );
+            becomeReady();
+          }, SESSION_ACK_TIMEOUT_MS);
+        };
+
+        // The server refused a session.update that carried hints, before any
+        // audio: ask again on the same socket with the two fields every
+        // generation takes. Once only — a second refusal is a real failure.
+        const dropHints = (why: string): boolean => {
+          if (!this.hintsUnanswered || this.hintsDropped) return false;
+          this.hintsDropped = true;
+          log.warn(`[voxtral] session hints refused (${why}) — continuing without them`);
+          if (!sendSessionUpdate(null)) return true;
+          if (createdSeen) awaitAnswer();
+          return true;
+        };
+
+        // Same refusal, but the server hung up instead of answering — or
+        // answered with an error and then hung up on the retry. Nothing the
+        // caller sent is lost — audio is still queued — so reconnect once,
+        // without the hints, inside the same handshake budget. It cannot loop:
+        // the new socket sends no hints, so hintsSent stays false on it.
+        const reopenWithoutHints = (why: string): boolean => {
+          if (!hintsSent || this.reopened) return false;
+          this.reopened = true;
+          this.hintsDropped = true;
+          log.warn(`[voxtral] socket lost after sending session hints (${why}) — reconnecting without them`);
+          this.clearAckTimer();
+          this.detachSocket();
+          this.hintsUnanswered = false;
+          open(null);
+          return true;
+        };
+
+        ws.onopen = () => {
+          if (gen !== this.generation) return;
+          log.info('[voxtral] onopen — sending session.update');
+          if (sendSessionUpdate(hints)) hintsSent = hints !== null;
+        };
+
+        ws.onmessage = (ev) => {
+          if (gen !== this.generation) return;
+          const frame = parseFrame(ev.data);
+          if (!frame) return;
+          const type = frame.type;
+
+          if (type === 'session.created') {
+            createdSeen = true;
+            // Without hints there is nothing to wait for: the update went out
+            // ahead of any audio and every generation takes its two fields.
+            // After a refusal the retry's answer is waited for as well, so a
+            // server that hangs up on it is still caught before audio flows.
+            if (this.hintsUnanswered || this.hintsDropped) awaitAnswer();
+            else becomeReady();
+            return;
+          }
+
+          if (type === 'session.updated') {
+            if (this.hintsUnanswered) log.info('[voxtral] session hints accepted');
+            this.hintsUnanswered = false;
+            becomeReady();
+            return;
+          }
+
+          if (type === 'transcription.text.delta') {
+            // Messages are handled in order: words mean the update is behind us.
+            this.hintsUnanswered = false;
+            const delta = asText(frame.text);
+            if (delta) {
+              this.accumulatedText += delta;
+              this.callbacks?.onPartial(this.accumulatedText);
+            }
+            return;
+          }
+
+          if (type === 'transcription.language') {
+            // `audio_language` is the field's name; `language` is what this
+            // client read for a long time and nothing ever arrived under.
+            const language = asText(frame.audio_language) ?? asText(frame.language);
+            if (language) this.detectedLanguage = language;
+            return;
+          }
+
+          if (type === 'transcription.done') {
+            this.hintsUnanswered = false;
+            // 3.x reports the language here rather than in an event of its own.
+            // It is this segment's, so it is handed over and not kept: what
+            // detectedLanguage holds by now may already be the next speaker's.
+            const language =
+              asText(frame.language) ?? asText(frame.audio_language) ?? this.detectedLanguage;
+            const finalText = asText(frame.text) ?? this.accumulatedText;
+            this.callbacks?.onFinal(finalText, language);
+
+            if (this.sessionMode) {
+              const answer = this.closeResolve;
+              if (answer) {
+                // The segment this answers was emptied when it was closed, and
+                // the accumulator has belonged to whoever spoke next ever since.
+                // Wiping it here is how a late answer eats their opening words.
+                this.clearClosePending();
+                answer({ text: finalText, language });
+              } else {
+                // The server ended a segment on its own — nobody closed it, so
+                // nobody has taken its text. Reset for the next one.
+                this.accumulatedText = '';
+                this.detectedLanguage = undefined;
               }
-            }
-          }
-          return;
-        }
-
-        if (frame.type === 'transcription.text.delta') {
-          const delta = asText(frame.text);
-          if (delta) {
-            this.accumulatedText += delta;
-            this.callbacks?.onPartial(this.accumulatedText);
-          }
-          return;
-        }
-
-        if (frame.type === 'transcription.language') {
-          const language = asText(frame.language);
-          if (language) this.detectedLanguage = language;
-          return;
-        }
-
-        if (frame.type === 'transcription.segment') {
-          // Emitted by Voxtral in streaming mode. Not used today.
-          return;
-        }
-
-        if (frame.type === 'transcription.done') {
-          const finalText = asText(frame.text) ?? this.accumulatedText;
-          this.callbacks?.onFinal(finalText, this.detectedLanguage);
-
-          if (this.sessionMode) {
-            const resolve = this.closeResolve;
-            if (resolve) {
-              // The segment this answers was emptied when it was closed, and
-              // the accumulator has belonged to whoever spoke next ever since.
-              // Wiping it here is how a late answer eats their opening words.
-              this.clearClosePending();
-              resolve({ text: finalText, language: this.detectedLanguage });
             } else {
-              // The server ended a segment on its own — nobody closed it, so
-              // nobody has taken its text. Reset for the next one.
-              this.accumulatedText = '';
-              this.detectedLanguage = undefined;
+              this.cleanup();
             }
-          } else {
-            this.cleanup();
+            return;
           }
-          return;
-        }
 
-        if (frame.type === 'error') {
-          const err = new Error(errorFrameMessage(frame.error));
+          if (type === 'error') {
+            const err = new Error(errorFrameMessage(frame.error));
+            if (!this.sessionReady) {
+              if (dropHints(err.message)) return;
+              fail(err);
+              return;
+            }
+            // A refused session.update leaves the session running on the
+            // settings it already had. Two ways to know that is what this is:
+            // our hints went unanswered past the wait and this is their
+            // answer, or it is the documented refusal of an update after audio
+            // started. A session that is actually dead also closes its socket,
+            // and onclose reports that.
+            if (this.hintsUnanswered || SESSION_LOCKED_ERROR.test(err.message)) {
+              this.hintsUnanswered = false;
+              log.warn(`[voxtral] session.update refused, session continues: ${err.message}`);
+              return;
+            }
+            this.callbacks?.onError(err);
+            this.cleanup();
+            return;
+          }
+
+          // Recognised and deliberately unused: diarised segments, the answer
+          // to a flush_now we never send (segments are closed with the legacy
+          // input_audio.flush → transcription.done), and turn detection we
+          // never switch on. Named here so none of them reads as a surprise.
+          if (
+            type === 'transcription.segment' ||
+            type === 'transcription.flush_done' ||
+            (isString(type) && type.startsWith('turn.'))
+          ) {
+            return;
+          }
+
+          if (isString(type) && !this.unknownEventsSeen.has(type)) {
+            this.unknownEventsSeen.add(type);
+            log.warn(`[voxtral] unknown server event "${type}" — ignored`);
+          }
+        };
+
+        ws.onerror = (ev) => {
+          if (gen !== this.generation) return;
+          const detail = describeEvent(ev);
+          log.error(`[voxtral] onerror ${detail}`);
+          const err = new Error(`WebSocket error: ${detail}`);
           if (!this.sessionReady) {
-            settle(() => { this.cleanup(); reject(err); });
+            if (reopenWithoutHints(detail)) return;
+            fail(err);
           } else {
             this.callbacks?.onError(err);
             this.cleanup();
           }
-        }
-      };
+        };
 
-      ws.onerror = (ev) => {
-        if (gen !== this.generation) return;
-        const detail = describeEvent(ev);
-        log.error(`[voxtral] onerror ${detail}`);
-        const err = new Error(`WebSocket error: ${detail}`);
-        if (!this.sessionReady) {
-          settle(() => { this.cleanup(); reject(err); });
-        } else {
-          this.callbacks?.onError(err);
-          this.cleanup();
-        }
-      };
-
-      ws.onclose = (ev) => {
-        if (gen !== this.generation) return;
-        const closeInfo = describeClose(ev);
-        log.info(`[voxtral] onclose ${closeInfo}`);
-        if (!this.sessionReady) {
-          settle(() => {
+        ws.onclose = (ev) => {
+          if (gen !== this.generation) return;
+          const closeInfo = describeClose(ev);
+          log.info(`[voxtral] onclose ${closeInfo}`);
+          if (!this.sessionReady) {
+            if (reopenWithoutHints(closeInfo)) return;
+            fail(new Error(`WebSocket closed before session.created (${closeInfo})`));
+          } else if (this.state !== 'ending' && this.state !== 'closed') {
+            this.callbacks?.onError(new Error(`WebSocket closed unexpectedly (${closeInfo})`));
             this.cleanup();
-            reject(new Error(`WebSocket closed before session.created (${closeInfo})`));
-          });
-        } else if (this.state !== 'ending' && this.state !== 'closed') {
-          this.callbacks?.onError(new Error(`WebSocket closed unexpectedly (${closeInfo})`));
-          this.cleanup();
-        }
+          }
+        };
       };
+
+      open(requestedHints);
     });
   }
 
@@ -640,6 +916,24 @@ export class VoxtralRealtimeClient {
     this.closeInFlight = null;
   }
 
+  private clearAckTimer(): void {
+    if (this.ackTimer) {
+      clearTimeout(this.ackTimer);
+      this.ackTimer = null;
+    }
+  }
+
+  /** Stop listening to the current socket and close it. */
+  private detachSocket(): void {
+    if (!this.ws) return;
+    this.ws.onopen = null;
+    this.ws.onmessage = null;
+    this.ws.onerror = null;
+    this.ws.onclose = null;
+    try { this.ws.close(1000, 'client-done'); } catch { /* already closed */ }
+    this.ws = null;
+  }
+
   private cleanup(): void {
     this.generation++;
     if (this.handshakeTimer) {
@@ -657,14 +951,9 @@ export class VoxtralRealtimeClient {
     this.finalWaiters = [];
     for (const w of waiters) w();
 
-    if (this.ws) {
-      this.ws.onopen = null;
-      this.ws.onmessage = null;
-      this.ws.onerror = null;
-      this.ws.onclose = null;
-      try { this.ws.close(1000, 'client-done'); } catch { /* already closed */ }
-      this.ws = null;
-    }
+    this.clearAckTimer();
+    this.hintsUnanswered = false;
+    this.detachSocket();
     this.state = 'closed';
     this.callbacks = null;
     this.preSessionChunkQueue = [];

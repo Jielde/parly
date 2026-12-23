@@ -1,4 +1,4 @@
-import { classifyPairText, writtenInScriptOf } from '../textLangId';
+import { classifyPairText, foreignToPair, writtenInScriptOf } from '../textLangId';
 
 // The classifier answers ONE question: which of the two configured pair
 // languages is this transcript written in? It must abstain (null) rather
@@ -197,5 +197,33 @@ describe('writtenInScriptOf — is this even the language they picked?', () => {
     expect(writtenInScriptOf('ひらがなカタカナ', 'ja')).toBe(true);
     // Kana, however, is not Chinese.
     expect(writtenInScriptOf('ひらがなカタカナ', 'zh')).toBe(false);
+  });
+});
+
+describe('foreignToPair — a script nobody in the room writes in', () => {
+  it('is true for a third script between two known ones', () => {
+    expect(foreignToPair('Привет, как дела?', 'es', 'en')).toBe(true);
+    expect(foreignToPair('你好我很好谢谢', 'fr', 'ru')).toBe(true);
+    expect(foreignToPair('Привет, как дела?', 'ja', 'ko')).toBe(true);
+  });
+
+  it('is false for text either speaker could have written', () => {
+    expect(foreignToPair('hola mundo', 'es', 'en')).toBe(false);
+    expect(foreignToPair('こんにちは、元気ですか', 'fr', 'ja')).toBe(false);
+    expect(foreignToPair('안녕하세요 반갑습니다', 'ja', 'ko')).toBe(false);
+  });
+
+  it('never calls Latin foreign, even where neither language writes in it', () => {
+    // Brands and loanwords come back in Latin from any speaker.
+    for (const [a, b] of [['ja', 'ko'], ['ja', 'zh'], ['zh', 'ko'], ['ru', 'ja'], ['ar', 'ja']]) {
+      expect(foreignToPair('YouTube', a, b)).toBe(false);
+      expect(foreignToPair('Wi-Fi OK', a, b)).toBe(false);
+      expect(foreignToPair('Google Maps', a, b)).toBe(false);
+    }
+  });
+
+  it('abstains on text too short to judge', () => {
+    expect(foreignToPair('OK', 'ja', 'ko')).toBe(false);
+    expect(foreignToPair('Да', 'es', 'en')).toBe(false);
   });
 });

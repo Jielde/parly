@@ -15,6 +15,7 @@ import { createMistralProbe } from './services/network/mistralProbe';
 import { loadMistralApiKey, saveMistralApiKey } from './services/storage/secureStorage';
 import { initLogStore, log } from './services/log/logStore';
 import { useSettingsStore } from './store/settingsStore';
+import { useUi } from './i18n/ui';
 import type { ProbeFn } from './services/network/NetworkMonitor';
 import type { RootStackParamList } from './navigation/types';
 import { color } from './ui';
@@ -37,6 +38,7 @@ interface AppProps {
 
 export default function App({ probe }: AppProps = {}): React.JSX.Element {
   const languagePairConfigured = useSettingsStore(s => s.languagePairConfigured);
+  const ui = useUi();
   // Settings persist to disk asynchronously; hold navigation until the
   // rehydrate lands so a returning user opens on Conversation, not on an
   // empty LanguagePair flash. (Mic permission is requested lazily on first
@@ -125,7 +127,7 @@ export default function App({ probe }: AppProps = {}): React.JSX.Element {
                 headerStyle: { backgroundColor: color.bg },
                 headerTintColor: color.fgMuted,
                 headerTitleStyle: { fontWeight: '400', fontSize: 16 },
-                headerTitle: 'Logs',
+                headerTitle: ui.logs.title,
                 headerBackTitle: '',
                 headerShadowVisible: false,
                 animation: 'slide_from_right',

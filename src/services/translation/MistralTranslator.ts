@@ -2,9 +2,13 @@
 //
 // Endpoint: POST https://api.mistral.ai/v1/chat/completions
 // Auth: Authorization: Bearer <key>
-// Wire format: SSE (text/event-stream). Each event is `data: {json}\n\n`.
-// Each chunk's JSON body has the shape:
-//   { choices: [{ delta: { content: "..." }, finish_reason: null|"stop" }] }
+// Wire format: SSE (text/event-stream). Each event is `data: {json}\n\n`
+// (or `\r\n\r\n` — the SSE spec allows either, and a proxy may rewrite it).
+// Each chunk's JSON body is:
+//   { choices: [{ delta: { content }, finish_reason: null|"stop"|"length"|… }] }
+// where `content` is a string, or — while a reasoning-capable model thinks —
+// a list of chunks: { type: "thinking", thinking: [...] } and
+// { type: "text", text }. Only the text is ever a translation.
 // Stream terminates with `data: [DONE]\n\n`.
 //
 // Why streaming + sentence-boundary chunking?
@@ -19,7 +23,8 @@
 //   independent chunks, causing audible choppiness. We require MIN_CHUNK_LEN
 //   (15) chars of accumulated text before emitting. Short single-sentence
 //   responses still work because the stream's tail flush always emits
-//   whatever's left.
+//   whatever's left. Japanese, Chinese and Korean targets chunk under their
+//   own profile — see CHUNKING.
 //
 // Why XHR at all, and why the capability is checked before asking?
 //   React Native's `fetch` is the whatwg-fetch polyfill. It has no
@@ -37,23 +42,131 @@
 //   is set before `send()` (XMLHttpRequest.js), which is why it is wired first.
 
 import { isAbortError } from '../../app/errors';
-import { isJsonObject, isString, parseJson } from '../../app/json';
+import { isJsonObject, isNumber, isString, parseJson, type JsonObject, type JsonValue } from '../../app/json';
 import { getLanguage } from '../../app/languages';
 import { isSendableKey } from '../auth/validateApiKey';
 import { log } from '../log/logStore';
 
 const ENDPOINT = 'https://api.mistral.ai/v1/chat/completions';
 const DEFAULT_MODEL = 'mistral-small-latest';
-const MIN_CHUNK_LEN = 15;
 
-// Sentence boundary regex with three alternatives:
-//   1) CJK fullwidth punctuation — emits without requiring a trailing space,
-//      since CJK doesn't space-separate (e.g. "测试。下一句").
-//   2) Latin punctuation + whitespace — requires `\s+` so mid-sentence
-//      abbreviations ("Mr.") that aren't followed by a hard break never
-//      match the next-char-is-space boundary, and so don't fragment.
-//   3) Any newline run — always a hard break.
-const SENTENCE_RE = /[。！？]+|[.!?…؟।]+\s+|\n+/g;
+// ── Translation models ───────────────────────────────────────────────────────
+
+/** How much a model is asked to reason before it writes. Only the values that
+ *  make a translation start sooner are named here. */
+export type ReasoningEffort = 'none' | 'low';
+
+/** One model the translation pipeline can run on, as Settings shows it. */
+export interface TranslationModelInfo {
+  readonly id: string;
+  readonly label: string;
+  /** Why someone would or would not pick it, in a few words. */
+  readonly note: string;
+  /** 'slow' is a model that cannot be stopped from reasoning before it
+   *  answers: every turn waits for that first. */
+  readonly speed: 'fast' | 'slow';
+}
+
+/**
+ * The models offered for translation. Every id is a current alias on Mistral's
+ * model pages (checked against the docs, 2026-12): `mistral-small-latest` is
+ * Mistral Small 4, `ministral-3b-latest` is Ministral 3 (3B),
+ * `mistral-large-latest` is Mistral Large 4. Mistral Medium 3.5 is left out —
+ * deprecated since 2026-10-31, retired 2027-04-30.
+ */
+export const TRANSLATION_MODEL_CATALOG = [
+  { id: 'mistral-small-latest', label: 'Mistral Small 4', note: 'fast · recommended', speed: 'fast' },
+  { id: 'ministral-3b-latest', label: 'Ministral 3 (3B)', note: 'fastest · least accurate', speed: 'fast' },
+  { id: 'mistral-large-latest', label: 'Mistral Large 4', note: 'slow: always reasons', speed: 'slow' },
+] as const satisfies readonly TranslationModelInfo[];
+
+/** The catalog entry for a model id, if it is one of the offered ones. */
+export function translationModelInfo(model: string): TranslationModelInfo | undefined {
+  return TRANSLATION_MODEL_CATALOG.find((m) => m.id === model);
+}
+
+// The least reasoning each model is DOCUMENTED to accept (docs: "Reasoning",
+// and the 2026-10-29 Large 4 release note). Reasoning is dead time in front of
+// a spoken reply, and a translation does not need it. Small 4 and Medium 3.5
+// take "none"; Large 4 rejects "none" with HTTP 400, defaults to "high" when
+// the field is omitted, and bottoms out at "low". A model that is not listed
+// gets no field at all — an unsupported value is a 400, not a no-op.
+const FASTEST_REASONING: ReadonlyMap<string, ReasoningEffort> = new Map([
+  ['mistral-small-latest', 'none'],
+  ['mistral-small-2603', 'none'],
+  ['mistral-medium-latest', 'none'],
+  ['mistral-medium-3-5', 'none'],
+  ['mistral-large-latest', 'low'],
+  ['mistral-large-4', 'low'],
+  ['mistral-large-4-0', 'low'],
+]);
+
+/** The `reasoning_effort` to send for a model, or undefined to send none. */
+export function fastestReasoningEffort(model: string): ReasoningEffort | undefined {
+  return FASTEST_REASONING.get(model);
+}
+
+// ── Sentence chunking ────────────────────────────────────────────────────────
+
+/** How translated text is cut into chunks for TTS, for one family of scripts. */
+interface ChunkingProfile {
+  readonly boundary: RegExp;
+  /** A chunk shorter than this waits for the next boundary. */
+  readonly minLen: number;
+  /** A comma only cuts once this much is pending — see CHUNKING.cjk. */
+  readonly softMinLen: number;
+}
+
+/** Kana, CJK ideographs, Hangul, halfwidth kana — what an ASCII `?` or `!`
+ *  has to be followed by to count as a sentence end without a space. */
+const CJK_LETTER = '\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uff66-\\uff9f';
+
+const CHUNKING = {
+  // Three alternatives:
+  //   1) CJK fullwidth punctuation — emits without requiring a trailing space,
+  //      since CJK doesn't space-separate (e.g. "测试。下一句").
+  //   2) Latin punctuation + whitespace — requires `\s+` so mid-sentence
+  //      abbreviations ("Mr.") that aren't followed by a hard break never
+  //      match the next-char-is-space boundary, and so don't fragment.
+  //   3) Any newline run — always a hard break.
+  standard: {
+    boundary: /[。！？．]+|[.!?…؟।]+\s+|\n+/g,
+    minLen: 15,
+    softMinLen: Number.POSITIVE_INFINITY,
+  },
+  // Japanese, Chinese, Korean. The standard profile made the first audio
+  // late, for three reasons, each answered here:
+  //   - 15 kana or kanji carry about twice what 15 Latin letters do, so the
+  //     minimum is 8;
+  //   - a model writing Japanese often ends a question with an ASCII `?`
+  //     and no space ("どこですか?まっすぐ…"), which never matched — `?`/`!`
+  //     directly before a CJK letter or opening bracket is a boundary;
+  //   - a long sentence has no 。 until its very end, so 、/， cuts once
+  //     softMinLen is pending. Short of that a comma stays where it is:
+  //     "はい、" spoken alone is the choppiness minLen exists to prevent.
+  // A closing bracket or quote right after the full stop stays with it.
+  cjk: {
+    boundary: new RegExp(
+      `[。！？．]+[」』）】”’]*|[.!?…؟।]+\\s+|[!?]+(?=[${CJK_LETTER}「『（])|[、，]|\\n+`,
+      'g',
+    ),
+    minLen: 8,
+    softMinLen: 25,
+  },
+} as const satisfies { readonly standard: ChunkingProfile; readonly cjk: ChunkingProfile };
+
+const CJK_TARGETS: ReadonlySet<string> = new Set(['ja', 'zh', 'ko']);
+
+/** 'ja-JP' and 'JA' are both 'ja'. */
+function baseLanguage(code: string): string {
+  return code.toLowerCase().split(/[-_]/)[0];
+}
+
+function chunkingFor(targetLang: string | undefined): ChunkingProfile {
+  return targetLang !== undefined && CJK_TARGETS.has(baseLanguage(targetLang))
+    ? CHUNKING.cjk
+    : CHUNKING.standard;
+}
 
 function languageName(code: string): string {
   return getLanguage(code.toLowerCase()).name;
@@ -88,6 +201,54 @@ function clip(s: string, max: number): string {
   const t = s.trim().replace(/\s+/g, ' ');
   return t.length <= max ? t : `${t.slice(0, max - 1)}…`;
 }
+
+/** What a language needs said about it beyond "translate into X". */
+interface LanguageAddendum {
+  /** Added when this is the language being written. */
+  readonly asTarget?: readonly string[];
+  /** Added when this is the language being heard. */
+  readonly asSource?: readonly string[];
+}
+
+// Small on purpose. Each line is here because the generic prompt gets that
+// language audibly wrong: the output is read aloud by a TTS voice, so a
+// romanised word or a reading in parentheses is spoken as garbage, and a
+// plain-form reply between strangers lands as rude. "The speaker's register"
+// stays the rule; these only set the default where the source language has no
+// such distinction to carry over.
+const LANGUAGE_ADDENDA: ReadonlyMap<string, LanguageAddendum> = new Map([
+  ['ja', {
+    asTarget: [
+      `Japanese output: use the polite です/ます register by default, and`,
+      `plain form only when the speaker is plainly being casual. Write in`,
+      `native Japanese script only — no romaji, no furigana, no readings in`,
+      `parentheses — with Japanese punctuation (。、？！). If names are`,
+      `listed for this conversation, keep them exactly as given; write any`,
+      `other foreign name in katakana.`,
+    ],
+    asSource: [
+      `Japanese often leaves the subject unsaid: resolve who or what is`,
+      `meant from the sentence and the conversation so far, and when that`,
+      `cannot be told, keep the rendering neutral rather than inventing a`,
+      `subject.`,
+    ],
+  }],
+  ['zh', {
+    asTarget: [
+      `Chinese output: natural, courteous spoken Mandarin (您 where a polite`,
+      `speaker would say it), in Chinese characters only — no pinyin, no`,
+      `readings in parentheses — with Chinese punctuation (。，？！).`,
+    ],
+  }],
+  ['ko', {
+    asTarget: [
+      `Korean output: the polite 해요체 register by default, 합쇼체 when the`,
+      `speaker is formal, and 반말 only when the speaker is plainly being`,
+      `casual. Write in Hangul only — no romanization, no readings in`,
+      `parentheses.`,
+    ],
+  }],
+]);
 
 function buildSystemPrompt(
   srcCode: string,
@@ -146,6 +307,9 @@ function buildSystemPrompt(
     `a natural ${tgt} rendering that a listener would actually say, not a`,
     `word-for-word transposition.`,
   ];
+
+  parts.push(...(LANGUAGE_ADDENDA.get(baseLanguage(tgtCode))?.asTarget ?? []));
+  parts.push(...(LANGUAGE_ADDENDA.get(baseLanguage(srcCode))?.asSource ?? []));
 
   const names = context?.names?.slice(0, MAX_PROMPT_NAMES) ?? [];
   if (names.length > 0) {
@@ -216,40 +380,212 @@ export interface TranslateStreamArgs extends TranslateStreamCallbacks {
   readonly context?: TranslationContext;
 }
 
-/** Parse a single SSE event (between `\n\n` boundaries) into a delta string. */
-export function parseSseEvent(event: string): string | null {
-  const lines = event.split('\n');
-  let payload = '';
-  for (const line of lines) {
-    const trimmed = line.startsWith('\r') ? line.slice(1) : line;
-    if (!trimmed.startsWith('data:')) continue;
-    payload += trimmed.slice(5).trimStart();
+// ── SSE decoding ─────────────────────────────────────────────────────────────
+
+/** What one SSE event turned out to be, decoded once. */
+export type SseFrame =
+  /** Nothing to act on: a comment, a keepalive, a frame that does not parse. */
+  | { readonly kind: 'ignored' }
+  /** The `[DONE]` terminator. */
+  | { readonly kind: 'done' }
+  /** The service reporting a failure inside an HTTP 200 stream. */
+  | { readonly kind: 'error'; readonly detail: string }
+  | {
+      readonly kind: 'delta';
+      /** Answer text only — never reasoning. */
+      readonly text: string;
+      /** The frame carried reasoning: the model is alive, not yet answering. */
+      readonly thinking: boolean;
+      readonly finishReason: string | null;
+    };
+
+const IGNORED: SseFrame = { kind: 'ignored' };
+
+/** `code`/`type`/`message` of an error payload, whichever are present. */
+function errorDetail(...sources: readonly (JsonValue | undefined)[]): string {
+  const seen: string[] = [];
+  for (const source of sources) {
+    if (isString(source)) seen.push(source);
+    if (!isJsonObject(source)) continue;
+    for (const field of [source.code, source.type, source.message]) {
+      if (isString(field) && field.length > 0) seen.push(field);
+      else if (isNumber(field)) seen.push(String(field));
+    }
   }
-  if (payload === '' || payload === '[DONE]') return null;
-  const frame = parseJson(payload);
-  if (!isJsonObject(frame)) return null;
-  const choices = frame.choices;
-  if (!Array.isArray(choices)) return '';
-  const first = choices[0];
-  if (!isJsonObject(first)) return '';
-  const delta = first.delta;
-  if (!isJsonObject(delta)) return '';
-  return isString(delta.content) ? delta.content : '';
+  return seen.join(' ').slice(0, 200);
 }
 
-/** Emit completed sentences from `buffer`, return the unflushed remainder. */
+/** The answer text in a `delta.content`, and whether reasoning rode along. */
+function readContent(content: JsonValue | undefined): { text: string; thinking: boolean } {
+  if (isString(content)) return { text: content, thinking: false };
+  if (!Array.isArray(content)) return { text: '', thinking: false };
+  let text = '';
+  let thinking = false;
+  for (const chunk of content) {
+    if (!isJsonObject(chunk)) continue;
+    if (chunk.type === 'thinking' || chunk.thinking !== undefined) thinking = true;
+    // `type` defaults to "text" on the wire schema, so a chunk that has only
+    // `text` is one. Anything else (references, tool references) is not prose.
+    else if ((chunk.type === 'text' || chunk.type === undefined) && isString(chunk.text)) {
+      text += chunk.text;
+    }
+  }
+  return { text, thinking };
+}
+
+function readFrame(frame: JsonObject): SseFrame {
+  // No error frame is documented for this endpoint, so every plausible
+  // spelling of one is read: `{error: {...}}`, `{error: "..."}`, and the
+  // API's HTTP error body (`{object: "error", message, type, code}`) sent
+  // down the stream. Dropping one leaves a turn that ends in silence.
+  if (frame.error !== undefined && frame.error !== null) {
+    return { kind: 'error', detail: errorDetail(frame.error, frame) };
+  }
+  if (frame.object === 'error') return { kind: 'error', detail: errorDetail(frame) };
+  const choices = frame.choices;
+  const first = Array.isArray(choices) ? choices[0] : undefined;
+  if (!isJsonObject(first)) return { kind: 'delta', text: '', thinking: false, finishReason: null };
+  const delta = first.delta;
+  const content = isJsonObject(delta) ? readContent(delta.content) : { text: '', thinking: false };
+  const finishReason = isString(first.finish_reason) ? first.finish_reason : null;
+  return { kind: 'delta', ...content, finishReason };
+}
+
+/** Decode a single SSE event (the text between two blank lines). */
+export function decodeSseEvent(event: string): SseFrame {
+  let payload = '';
+  for (const line of event.split(/\r\n|\r|\n/)) {
+    if (!line.startsWith('data:')) continue;
+    payload += line.slice(5).trimStart();
+  }
+  if (payload === '') return IGNORED;
+  if (payload.trim() === '[DONE]') return { kind: 'done' };
+  const frame = parseJson(payload);
+  return isJsonObject(frame) ? readFrame(frame) : IGNORED;
+}
+
+/** Parse a single SSE event into its answer text: null when the event carries
+ *  no completion frame at all, '' when it carries one with no text. */
+export function parseSseEvent(event: string): string | null {
+  const frame = decodeSseEvent(event);
+  if (frame.kind === 'delta') return frame.text;
+  return frame.kind === 'error' ? '' : null;
+}
+
+/** End of the first complete SSE event in `buffer`: where the event stops and
+ *  where the next one starts. Events end at a blank line, and a line may end
+ *  in LF, CRLF or a bare CR. A lone trailing CR is left alone — its LF may
+ *  simply not have arrived yet. */
+const EVENT_BREAK = /\r\n\r\n|\n\n|\r\r(?!\n)|\n\r\n|\r\n\n/;
+
+function nextEvent(buffer: string): { event: string; rest: string } | null {
+  const m = EVENT_BREAK.exec(buffer);
+  if (m === null) return null;
+  return { event: buffer.slice(0, m.index), rest: buffer.slice(m.index + m[0].length) };
+}
+
+/** How the service's own failure, reported mid-stream, reads as an Error. The
+ *  lead phrase is what pipeline/errors.ts classifies on; the detail is for the
+ *  log. "cancel" is rewritten because that classifier treats the word as the
+ *  user's own doing and shows nothing — the one outcome a failure must not have. */
+function streamErrorMessage(detail: string): string {
+  const quoted = detail.replace(/cancel/gi, 'abort');
+  const lead =
+    /\b40[13]\b|unauthori[sz]ed|authenticat|api key/i.test(detail) ? 'Authentication failed (check API key).' :
+    /\b429\b|rate.?limit|too many requests|capacity|quota/i.test(detail) ? 'Rate limit exceeded.' :
+    'Mistral service error.';
+  return `Translation stream error: ${lead}${quoted === '' ? '' : ` [${quoted}]`}`;
+}
+
+// ── Reasoning that arrives as text ───────────────────────────────────────────
+
+const THINK_OPEN = '<think>';
+const THINK_CLOSE = '</think>';
+
+/** Length of the longest tail of `text` that could be the start of `tag`. */
+function partialTagTail(text: string, tag: string): number {
+  const lower = text.toLowerCase();
+  for (let k = Math.min(tag.length - 1, lower.length); k > 0; k--) {
+    if (lower.endsWith(tag.slice(0, k))) return k;
+  }
+  return 0;
+}
+
+/**
+ * Removes literal `<think>…</think>` blocks from streamed text.
+ *
+ * Reasoning is meant to arrive as its own chunk type, and the request asks for
+ * none. This is for when it arrives inline anyway (older reasoning models did
+ * exactly that): everything the sink emits is displayed and then spoken aloud,
+ * and a model's scratch work read out to the other person is worse than
+ * silence. Tags split across deltas are held back until they resolve.
+ */
+export class ThinkStripper {
+  private inside = false;
+  private held = '';
+  /** Whitespace after a closed block belongs to the block, not the answer. */
+  private eatSpace = false;
+
+  /** True while inside an unclosed block — the model is busy, not stalled. */
+  get thinking(): boolean {
+    return this.inside;
+  }
+
+  /** Feed a delta; returns the part of it (and of earlier held text) that is
+   *  answer text. */
+  push(delta: string): string {
+    let input = this.held + delta;
+    this.held = '';
+    let out = '';
+    for (;;) {
+      const tag = this.inside ? THINK_CLOSE : THINK_OPEN;
+      const at = input.toLowerCase().indexOf(tag);
+      const end = at === -1 ? input.length - partialTagTail(input, tag) : at;
+      if (!this.inside) out += this.visible(input.slice(0, end));
+      if (at === -1) {
+        this.held = input.slice(end);
+        return out;
+      }
+      input = input.slice(at + tag.length);
+      this.eatSpace = this.inside;
+      this.inside = !this.inside;
+    }
+  }
+
+  /** End of stream: a held "<th" that never became a tag was just text. */
+  flush(): string {
+    const rest = this.inside ? '' : this.visible(this.held);
+    this.held = '';
+    return rest;
+  }
+
+  private visible(text: string): string {
+    if (!this.eatSpace) return text;
+    const trimmed = text.trimStart();
+    if (trimmed !== '') this.eatSpace = false;
+    return trimmed;
+  }
+}
+
+/**
+ * Emit completed sentences from `buffer`, return the unflushed remainder.
+ * `targetLang` picks the chunking profile; without it, the standard one.
+ */
 export function flushSentences(
   buffer: string,
   onSentence: (sentence: string) => void,
+  targetLang?: string,
 ): string {
-  // Match all candidate boundaries; emit when accumulated reaches MIN_CHUNK_LEN.
-  SENTENCE_RE.lastIndex = 0;
+  const { boundary, minLen, softMinLen } = chunkingFor(targetLang);
+  // Match all candidate boundaries; emit when accumulated reaches the minimum.
+  boundary.lastIndex = 0;
   let lastEmitEnd = 0;
   let m: RegExpExecArray | null;
-  while ((m = SENTENCE_RE.exec(buffer)) !== null) {
+  while ((m = boundary.exec(buffer)) !== null) {
     const cutEnd = m.index + m[0].length;
     const candidate = buffer.slice(lastEmitEnd, cutEnd).trim();
-    if (candidate.length >= MIN_CHUNK_LEN) {
+    const soft = m[0] === '、' || m[0] === '，';
+    if (candidate.length >= (soft ? softMinLen : minLen)) {
       onSentence(candidate);
       lastEmitEnd = cutEnd;
     }
@@ -420,10 +756,59 @@ function abortError(): Error {
   return err;
 }
 
+// ── Deadlines ────────────────────────────────────────────────────────────────
+
+/**
+ * How long the translator waits, and what it waits with.
+ *
+ * Nothing bounded a translation before: a request the service accepted and
+ * then never answered left the speaker's turn "translating" for as long as the
+ * socket stayed open. Injected so a test can fire a deadline instead of
+ * sleeping through it.
+ */
+export interface TranslatorTiming {
+  /** From sending the request to the first sign of the model writing —
+   *  answer text or reasoning. */
+  readonly firstTokenMs: number;
+  /** Longest silence tolerated between two such signs once they started. */
+  readonly stallMs: number;
+  /** From sending the request to the first ANSWER text. Only a model that
+   *  reasons first can pass the other two and still fail this one. */
+  readonly firstTextMs: number;
+  /** Arm a one-shot timer; the returned function disarms it. */
+  readonly startTimer: (onFire: () => void, ms: number) => () => void;
+}
+
+export const DEFAULT_TRANSLATOR_TIMING: TranslatorTiming = {
+  // A first token normally lands in well under a second. Eight is past any
+  // queueing worth waiting out and still short enough to say the turn again.
+  firstTokenMs: 8_000,
+  stallMs: 8_000,
+  firstTextMs: 30_000,
+  startTimer: (onFire, ms) => {
+    const id = setTimeout(onFire, ms);
+    return () => clearTimeout(id);
+  },
+};
+
+/** How one POST ended: the transport's answer, or why there is none. */
+type PostOutcome =
+  | { readonly kind: 'answered'; readonly result: StreamPostResult }
+  | { readonly kind: 'failed'; readonly error: Error };
+
 // ── Translator class ─────────────────────────────────────────────────────────
 
 export class MistralTranslator {
-  constructor(private readonly fetcher: StreamingFetcher = defaultFetcher) {}
+  /** Models that answered 400 to a request carrying `reasoning_effort` and
+   *  then took the same request without it. An alias like `-latest` moves
+   *  between generations, and the table above is only as current as the docs
+   *  it was read from — one wasted request, once, rather than every turn. */
+  private readonly reasoningRejected = new Set<string>();
+
+  constructor(
+    private readonly fetcher: StreamingFetcher = defaultFetcher,
+    private readonly timing: TranslatorTiming = DEFAULT_TRANSLATOR_TIMING,
+  ) {}
 
   /**
    * Open an HTTP/2 connection to api.mistral.ai and validate the API key.
@@ -467,8 +852,8 @@ export class MistralTranslator {
 
     const model = args.model ?? DEFAULT_MODEL;
     const systemPrompt = buildSystemPrompt(args.sourceLang, args.targetLang, args.context);
-
-    const reqBody = JSON.stringify({
+    const effort = this.reasoningRejected.has(model) ? undefined : fastestReasoningEffort(model);
+    const request = {
       model,
       messages: [
         { role: 'system', content: systemPrompt },
@@ -476,57 +861,159 @@ export class MistralTranslator {
       ],
       stream: true,
       temperature: 0,
-    });
+    };
 
     let sseBuffer = '';
     let translationBuffer = '';
     let fullText = '';
     let firstTokenSent = false;
+    let finishReason: string | null = null;
+    let stripper = new ThinkStripper();
+    // Set once, by whatever ends the turn early: a deadline, or the service's
+    // own error frame. From then on the stream is dead to the caller, even if
+    // the transport keeps delivering.
+    let failure: Error | null = null;
+
+    // Own controller, so a deadline can abort the request without borrowing
+    // the caller's signal — and so the caller's abort still reaches the wire.
+    const controller = new AbortController();
+    const relayAbort = () => controller.abort();
+    if (args.signal?.aborted) controller.abort();
+    else args.signal?.addEventListener('abort', relayAbort, { once: true });
+
+    let giveUp: () => void = () => {};
+    const fail = (error: Error) => {
+      if (failure !== null) return;
+      failure = error;
+      controller.abort();
+      giveUp();
+    };
+
+    let disarmWatchdog: () => void = () => {};
+    let disarmFirstText: () => void = () => {};
+    const watch = (ms: number, what: string) => {
+      disarmWatchdog();
+      disarmWatchdog = this.timing.startTimer(
+        // "timeout" is the word pipeline/errors.ts files under a dropped
+        // connection, which is what this is from where the speaker stands.
+        () => fail(new Error(`Translation timeout: ${what} after ${ms} ms`)),
+        ms,
+      );
+    };
+    const disarm = () => {
+      disarmWatchdog();
+      disarmFirstText();
+    };
+
+    const take = (text: string) => {
+      if (text === '') return;
+      if (!firstTokenSent) {
+        firstTokenSent = true;
+        disarmFirstText();
+        args.onFirstToken?.();
+      }
+      translationBuffer += text;
+      fullText += text;
+      args.onDelta?.(fullText);
+      translationBuffer = flushSentences(translationBuffer, args.onSentence, args.targetLang);
+    };
+
+    const handle = (frame: SseFrame) => {
+      if (frame.kind === 'error') {
+        fail(new Error(streamErrorMessage(frame.detail)));
+        return;
+      }
+      if (frame.kind !== 'delta') return;
+      if (frame.finishReason !== null) finishReason = frame.finishReason;
+      const text = stripper.push(frame.text);
+      // Reasoning is not a translation, but it is the model working: it keeps
+      // the stall clock from firing on a model that thinks before it writes.
+      if (frame.thinking || frame.text !== '') watch(this.timing.stallMs, 'the stream stalled');
+      take(text);
+    };
 
     const sink: ChunkSink = (textChunk) => {
+      if (failure !== null) return;
       sseBuffer += textChunk;
-      let boundary = sseBuffer.indexOf('\n\n');
-      while (boundary !== -1) {
-        const event = sseBuffer.slice(0, boundary);
-        sseBuffer = sseBuffer.slice(boundary + 2);
-        const delta = parseSseEvent(event);
-        if (delta != null && delta.length > 0) {
-          if (!firstTokenSent) {
-            firstTokenSent = true;
-            args.onFirstToken?.();
-          }
-          translationBuffer += delta;
-          fullText += delta;
-          args.onDelta?.(fullText);
-          translationBuffer = flushSentences(translationBuffer, args.onSentence);
-        }
-        boundary = sseBuffer.indexOf('\n\n');
+      for (let next = nextEvent(sseBuffer); next !== null; next = nextEvent(sseBuffer)) {
+        sseBuffer = next.rest;
+        handle(decodeSseEvent(next.event));
+        if (failure !== null) return;
       }
     };
 
-    let result;
-    try {
-      result = await this.fetcher.postStream({
-        url: ENDPOINT,
-        headers: {
-          Authorization: `Bearer ${args.apiKey.trim()}`,
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-        },
-        body: reqBody,
-        signal: args.signal,
-        onChunk: sink,
-        onOpen: args.onRequestOpen,
+    const post = async (body: string): Promise<PostOutcome> => {
+      const gaveUp = new Promise<null>((resolve) => {
+        giveUp = () => resolve(null);
       });
-    } catch (e) {
-      if (isAbortError(e)) {
-        args.onError(new Error('Translation cancelled'));
-        return;
+      watch(this.timing.firstTokenMs, 'no first token');
+      disarmFirstText = this.timing.startTimer(
+        () => fail(new Error(`Translation timeout: no translated text after ${this.timing.firstTextMs} ms`)),
+        this.timing.firstTextMs,
+      );
+      const answered = this.fetcher
+        .postStream({
+          url: ENDPOINT,
+          headers: {
+            Authorization: `Bearer ${args.apiKey.trim()}`,
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+          },
+          body,
+          signal: controller.signal,
+          onChunk: sink,
+          onOpen: args.onRequestOpen,
+        })
+        .then(
+          (result): PostOutcome => ({ kind: 'answered', result }),
+          (cause): PostOutcome => ({
+            kind: 'failed',
+            error: new Error(
+              isAbortError(cause) ? 'Translation cancelled' : `Translation request failed: ${String(cause)}`,
+            ),
+          }),
+        );
+      // Raced, not awaited: a transport that ignores the abort must not be
+      // able to hold the turn open past its deadline.
+      const outcome = await Promise.race([answered, gaveUp]);
+      disarm();
+      return outcome ?? { kind: 'failed', error: failure ?? new Error('Translation request failed') };
+    };
+
+    let outcome: PostOutcome;
+    try {
+      outcome = await post(JSON.stringify(effort === undefined ? request : { ...request, reasoning_effort: effort }));
+      if (
+        effort !== undefined && failure === null && fullText === ''
+        && outcome.kind === 'answered' && outcome.result.status === 400
+      ) {
+        // An unsupported reasoning_effort is a 400 (code 3051). So are other
+        // things, and the body's wording is not a contract — so the retry is
+        // on the status alone, and only what the retry does decides whether
+        // the field was the problem.
+        log.warn(`[translate] ${model} answered 400 with reasoning_effort=${effort} — retrying without it`);
+        sseBuffer = '';
+        stripper = new ThinkStripper();
+        outcome = await post(JSON.stringify(request));
+        if (outcome.kind === 'answered' && outcome.result.ok) this.reasoningRejected.add(model);
       }
-      args.onError(new Error(`Translation request failed: ${String(e)}`));
+    } finally {
+      disarm();
+      args.signal?.removeEventListener('abort', relayAbort);
+    }
+
+    // Ours first: when a deadline aborted the request, the transport's
+    // "aborted" is the echo of that, not the user cancelling.
+    if (failure !== null) {
+      args.onError(failure);
+      return;
+    }
+    if (outcome.kind === 'failed') {
+      args.onError(outcome.error);
       return;
     }
 
+    const result = outcome.result;
     if (!result.ok) {
       const status = result.status;
       const body = (result.errorBody ?? '').slice(0, 200);
@@ -539,14 +1026,39 @@ export class MistralTranslator {
       return;
     }
 
-    // Final flush — process any remaining SSE buffer, then emit trailing text.
-    if (sseBuffer.length > 0) {
-      const delta = parseSseEvent(sseBuffer);
-      if (delta != null && delta.length > 0) {
-        translationBuffer += delta;
-        fullText += delta;
-      }
+    // Final flush — an event the stream ended on without its blank line, then
+    // whatever the think filter was holding back.
+    if (sseBuffer.length > 0) handle(decodeSseEvent(sseBuffer));
+    // That last frame re-armed the stall clock on a stream that is over.
+    disarm();
+    if (failure === null) take(stripper.flush());
+    if (failure !== null) {
+      args.onError(failure);
+      return;
     }
+
+    // A stream that ends for any reason but "stop" did not finish the
+    // sentence it was in. The complete sentences are already spoken and
+    // cannot be unsaid; the unfinished tail is NOT spoken, and the turn is
+    // reported failed rather than passed off as the whole translation —
+    // half a sentence delivered as the whole of one is a mistranslation
+    // nobody can detect. No finish_reason at all is left alone: that is how a
+    // stream without one always looked, and it is not evidence of anything.
+    if (finishReason === 'error') {
+      args.onError(new Error(streamErrorMessage('finish_reason=error')));
+      return;
+    }
+    if (finishReason !== null && finishReason !== 'stop') {
+      args.onError(new Error(`Translation incomplete: the model stopped early (finish_reason=${finishReason}).`));
+      return;
+    }
+    // Nothing to say is not a translation of something that was said. This
+    // used to be onDone(''): a turn that completed, silently, with no text.
+    if (fullText.trim() === '') {
+      args.onError(new Error('Translation came back empty: the model returned no text.'));
+      return;
+    }
+
     const trailing = translationBuffer.trim();
     if (trailing.length > 0) args.onSentence(trailing);
     args.onDone(fullText);

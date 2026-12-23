@@ -2,11 +2,19 @@
  * VoxtralRealtimeClient tests — WebSocket fully mocked via factory injection.
  */
 
+import type { JsonObject } from '../../../app/json';
+import { clearLogs, getLogs } from '../../log/logStore';
 import {
   VoxtralRealtimeClient,
+  DEFAULT_VOXTRAL_REALTIME_MODEL,
   TARGET_STREAMING_DELAY_MS,
   STREAMING_DELAY_ACCURATE_MS,
   STREAMING_DELAY_FAST_MS,
+  VOXTRAL_REALTIME_3_1,
+  VOXTRAL_REALTIME_LEGACY,
+  isValidStreamingDelayMs,
+  isVoxtral3Model,
+  sessionHintsFor,
   type SocketFrame,
   type WebSocketLike,
   type WebSocketFactory,
@@ -95,7 +103,7 @@ describe('VoxtralRealtimeClient', () => {
     await startPromise;
 
     expect(fake.capturedUrl).toContain('wss://api.mistral.ai/v1/audio/transcriptions/realtime');
-    expect(fake.capturedUrl).toContain('model=voxtral-mini-transcribe-realtime-2602');
+    expect(fake.capturedUrl).toContain('model=voxtral-mini-transcribe-realtime-3-1');
     expect(fake.capturedHeaders).toEqual({ Authorization: 'Bearer sk-test' });
   });
 
@@ -691,5 +699,577 @@ describe('VoxtralRealtimeClient — refusing a key that cannot be sent', () => {
     // survives. So the socket is never reached at all.
     expect(fake.capturedUrl).toBeNull();
     expect(fake.capturedHeaders).toBeNull();
+  });
+});
+
+// ── Voxtral 3.x ──────────────────────────────────────────────────────────────
+//
+// None of this has met the live service. What these pin down is the half that
+// can be: what goes on the wire, and that every way the server might refuse it
+// ends in a working session rather than a lost turn.
+
+/** A factory handing out a fresh socket per connection, for reconnects. */
+function createFakeWsSequence() {
+  const sockets: FakeWs[] = [];
+  const factory: WebSocketFactory = (url, headers) => {
+    const fake = createFakeWs();
+    fake.factory(url, headers);
+    sockets.push(fake.ws);
+    return fake.ws;
+  };
+  return { sockets, factory };
+}
+
+const sentFrames = (ws: FakeWs) => ws.sent.map((frame) => JSON.parse(frame));
+const sessionUpdates = (ws: FakeWs) => sentFrames(ws).filter((m) => m.type === 'session.update');
+const frame = (body: JsonObject) => JSON.stringify(body);
+const warnings = () => getLogs().filter((e) => e.level === 'warn').map((e) => e.message);
+
+describe('VoxtralRealtimeClient — models', () => {
+  it('defaults to the pinned 3.1 model', () => {
+    expect(DEFAULT_VOXTRAL_REALTIME_MODEL).toBe('voxtral-mini-transcribe-realtime-3-1');
+    expect(VOXTRAL_REALTIME_3_1).toBe(DEFAULT_VOXTRAL_REALTIME_MODEL);
+    expect(VOXTRAL_REALTIME_LEGACY).toBe('voxtral-mini-transcribe-realtime-2602');
+  });
+
+  it('tells the 3.x generation from the legacy one', () => {
+    for (const model of [
+      'voxtral-mini-transcribe-realtime-3-1',
+      'voxtral-mini-transcribe-realtime-3-0',
+      'voxtral-mini-transcribe-realtime-3',
+      'voxtral-mini-transcribe-realtime-latest',
+    ]) {
+      expect(isVoxtral3Model(model)).toBe(true);
+    }
+    for (const model of [
+      'voxtral-mini-transcribe-realtime-2602',
+      'voxtral-mini-transcribe-realtime-26-02',
+      // The legacy alias — close to the 3.x one, and not it.
+      'voxtral-mini-realtime-latest',
+      'voxtral-mini-transcribe-3-1',
+      '',
+    ]) {
+      expect(isVoxtral3Model(model)).toBe(false);
+    }
+  });
+});
+
+describe('VoxtralRealtimeClient — streaming delay', () => {
+  it('accepts the documented values and nothing else', () => {
+    for (const ms of [80, 160, 240, 320, 480, 1200, 2400]) {
+      expect(isValidStreamingDelayMs(ms)).toBe(true);
+    }
+    for (const ms of [0, -80, 40, 300, 500, 1280, 1600, 2320, 4800, 480.5, NaN]) {
+      expect(isValidStreamingDelayMs(ms)).toBe(false);
+    }
+  });
+
+  it('falls back to the default rather than send a delay the API refuses', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    clearLogs();
+
+    await handshake(fake, svc, recording(), { targetStreamingDelayMs: 300 });
+
+    expect(sessionUpdates(fake.ws)[0].session.target_streaming_delay_ms).toBe(
+      STREAMING_DELAY_ACCURATE_MS,
+    );
+    expect(warnings().some((m) => m.includes('300'))).toBe(true);
+  });
+});
+
+describe('sessionHintsFor', () => {
+  const M3 = VOXTRAL_REALTIME_3_1;
+
+  it('gives the legacy model nothing, whatever is known', () => {
+    expect(sessionHintsFor(VOXTRAL_REALTIME_LEGACY, ['fr', 'en'], ['Northwind'])).toBeNull();
+  });
+
+  it('is null when there is nothing to say', () => {
+    expect(sessionHintsFor(M3)).toBeNull();
+    expect(sessionHintsFor(M3, [], ['', '  '])).toBeNull();
+  });
+
+  it('pins one known language', () => {
+    expect(sessionHintsFor(M3, ['fr'])).toEqual({ language: 'fr' });
+    // The same language on both sides is one language, not two candidates.
+    expect(sessionHintsFor(M3, ['fr', 'fr'])).toEqual({ language: 'fr' });
+  });
+
+  it('offers two known languages as candidates', () => {
+    expect(sessionHintsFor(M3, ['fr', 'en'])).toEqual({ languages: ['fr', 'en'] });
+  });
+
+  it('drops the region and the case', () => {
+    expect(sessionHintsFor(M3, ['pt-BR', 'EN_us'])).toEqual({ languages: ['pt', 'en'] });
+  });
+
+  it('never pins a two-language conversation to the one language it can hint', () => {
+    // Hebrew and Swahili are not in the documented set.
+    expect(sessionHintsFor(M3, ['fr', 'he'])).toBeNull();
+    expect(sessionHintsFor(M3, ['sw'])).toBeNull();
+  });
+
+  it('keeps the documented exclusions out of `languages` but allows them alone', () => {
+    expect(sessionHintsFor(M3, ['hi', 'en'])).toBeNull();
+    for (const code of ['hi', 'pa', 'mr', 'gu']) {
+      expect(sessionHintsFor(M3, [code])).toEqual({ language: code });
+    }
+    // Urdu is excluded from `languages` and not listed as supported at all.
+    expect(sessionHintsFor(M3, ['ur'])).toBeNull();
+  });
+
+  it('sends no candidates past the documented five', () => {
+    expect(sessionHintsFor(M3, ['fr', 'en', 'es', 'de', 'it'])?.languages).toHaveLength(5);
+    expect(sessionHintsFor(M3, ['fr', 'en', 'es', 'de', 'it', 'pt'])).toBeNull();
+  });
+
+  it('tidies context bias and sends it with or without a language', () => {
+    expect(sessionHintsFor(M3, [], [' Northwind ', '', 'Quillara', 'Northwind'])).toEqual({
+      context_bias: ['Northwind', 'Quillara'],
+    });
+    // An unhintable language costs the language hint, not the vocabulary.
+    expect(sessionHintsFor(M3, ['he'], ['Northwind'])).toEqual({ context_bias: ['Northwind'] });
+    const many = Array.from({ length: 150 }, (_, i) => `term${i}`);
+    expect(sessionHintsFor(M3, ['en'], many)?.context_bias).toHaveLength(100);
+  });
+});
+
+describe('VoxtralRealtimeClient — 3.x session fields', () => {
+  it('sends language, or languages, and context_bias under their wire names', async () => {
+    const one = createFakeWs();
+    const svcOne = new VoxtralRealtimeClient(one.factory);
+    const startOne = svcOne.start(
+      { apiKey: 'sk', languages: ['fr'], contextBias: ['Northwind'] },
+      recording().callbacks,
+    );
+    one.ws.fire('open');
+    one.ws.fire('message', frame({ type: 'session.created', session: {} }));
+    one.ws.fire('message', frame({ type: 'session.updated', session: {} }));
+    await startOne;
+    expect(sessionUpdates(one.ws)).toEqual([{
+      type: 'session.update',
+      session: {
+        audio_format: { encoding: 'pcm_s16le', sample_rate: 16000 },
+        target_streaming_delay_ms: STREAMING_DELAY_ACCURATE_MS,
+        language: 'fr',
+        context_bias: ['Northwind'],
+      },
+    }]);
+
+    const two = createFakeWs();
+    const svcTwo = new VoxtralRealtimeClient(two.factory);
+    const startTwo = svcTwo.start({ apiKey: 'sk', languages: ['fr', 'en'] }, recording().callbacks);
+    two.ws.fire('open');
+    two.ws.fire('message', frame({ type: 'session.created', session: {} }));
+    two.ws.fire('message', frame({ type: 'session.updated', session: {} }));
+    await startTwo;
+    const session = sessionUpdates(two.ws)[0].session;
+    expect(session.languages).toEqual(['fr', 'en']);
+    // Mutually exclusive on the server: never both.
+    expect(session).not.toHaveProperty('language');
+    expect(session).not.toHaveProperty('context_bias');
+  });
+
+  it('sends the legacy model the two fields it takes and nothing else', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+
+    // session.created alone is enough: nothing optional is outstanding.
+    await handshake(fake, svc, recording(), {
+      model: VOXTRAL_REALTIME_LEGACY,
+      languages: ['fr', 'en'],
+      contextBias: ['Northwind'],
+    });
+
+    expect(Object.keys(sessionUpdates(fake.ws)[0].session).sort()).toEqual([
+      'audio_format',
+      'target_streaming_delay_ms',
+    ]);
+  });
+
+  it('holds audio until the hints are answered — the session locks at the first chunk', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+
+    const startPromise = svc.start({ apiKey: 'sk', languages: ['fr', 'en'] }, recording().callbacks);
+    svc.feedAudio('AAAA');
+    fake.ws.fire('open');
+    fake.ws.fire('message', frame({ type: 'session.created', session: {} }));
+
+    expect(svc.currentState).toBe('connecting');
+    expect(sentFrames(fake.ws).some((m) => m.type === 'input_audio.append')).toBe(false);
+
+    fake.ws.fire('message', frame({ type: 'session.updated', session: {} }));
+    await startPromise;
+
+    expect(svc.currentState).toBe('streaming');
+    expect(sentFrames(fake.ws).map((m) => m.type)).toEqual(['session.update', 'input_audio.append']);
+  });
+
+  it('retries once without the hints when the server refuses them, on the same socket', async () => {
+    const seq = createFakeWsSequence();
+    const svc = new VoxtralRealtimeClient(seq.factory);
+    const rec = recording();
+    clearLogs();
+
+    const startPromise = svc.start(
+      { apiKey: 'sk', languages: ['fr', 'en'], contextBias: ['Northwind'] },
+      rec.callbacks,
+    );
+    svc.feedAudio('AAAA');
+    const ws = seq.sockets[0];
+    ws.fire('open');
+    ws.fire('message', frame({ type: 'session.created', session: {} }));
+    ws.fire('message', frame({
+      type: 'error',
+      error: { message: { languages: 'Extra inputs are not permitted' }, code: 3001 },
+    }));
+
+    // Not failed, not ready: the retry is out and audio is still held.
+    expect(svc.currentState).toBe('connecting');
+    const updates = sessionUpdates(ws);
+    expect(updates).toHaveLength(2);
+    expect(Object.keys(updates[1].session).sort()).toEqual([
+      'audio_format',
+      'target_streaming_delay_ms',
+    ]);
+    expect(sentFrames(ws).some((m) => m.type === 'input_audio.append')).toBe(false);
+
+    ws.fire('message', frame({ type: 'session.updated', session: {} }));
+    await startPromise;
+
+    expect(seq.sockets).toHaveLength(1);
+    expect(svc.currentState).toBe('streaming');
+    expect(sentFrames(ws).filter((m) => m.type === 'input_audio.append')).toHaveLength(1);
+    expect(rec.errors).toHaveLength(0);
+    expect(warnings().some((m) => m.includes('hints refused'))).toBe(true);
+  });
+
+  it('fails the handshake when the retry is refused as well', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+
+    const startPromise = svc.start({ apiKey: 'sk', languages: ['fr'] }, recording().callbacks);
+    fake.ws.fire('open');
+    fake.ws.fire('message', frame({ type: 'session.created', session: {} }));
+    fake.ws.fire('message', frame({ type: 'error', error: { message: 'no hints', code: 1 } }));
+    fake.ws.fire('message', frame({ type: 'error', error: { message: 'no session', code: 2 } }));
+
+    await expect(startPromise).rejects.toThrow(/no session/);
+    expect(sessionUpdates(fake.ws)).toHaveLength(2);
+  });
+
+  it('reconnects once without the hints when the server hangs up on them', async () => {
+    const seq = createFakeWsSequence();
+    const svc = new VoxtralRealtimeClient(seq.factory);
+    const rec = recording();
+
+    const startPromise = svc.start({ apiKey: 'sk', languages: ['fr', 'en'] }, rec.callbacks);
+    svc.feedAudio('AAAA');
+    seq.sockets[0].fire('open');
+    seq.sockets[0].fire('message', frame({ type: 'session.created', session: {} }));
+    seq.sockets[0].fire('close');
+
+    expect(seq.sockets).toHaveLength(2);
+    const second = seq.sockets[1];
+    second.fire('open');
+    second.fire('message', frame({ type: 'session.created', session: {} }));
+    second.fire('message', frame({ type: 'session.updated', session: {} }));
+    await startPromise;
+
+    expect(sessionUpdates(second)[0].session).not.toHaveProperty('languages');
+    // The audio fed during the first attempt was not lost with its socket.
+    expect(sentFrames(second).filter((m) => m.type === 'input_audio.append')).toHaveLength(1);
+    expect(rec.errors).toHaveLength(0);
+
+    // A stale event from the abandoned socket changes nothing.
+    seq.sockets[0].fire('close');
+    expect(svc.currentState).toBe('streaming');
+  });
+
+  it('still reconnects when the server refuses the hints and then hangs up', async () => {
+    const seq = createFakeWsSequence();
+    const svc = new VoxtralRealtimeClient(seq.factory);
+    const rec = recording();
+
+    const startPromise = svc.start({ apiKey: 'sk', languages: ['fr', 'ja'] }, rec.callbacks);
+    svc.feedAudio('AAAA');
+    const first = seq.sockets[0];
+    first.fire('open');
+    first.fire('message', frame({ type: 'session.created', session: {} }));
+    first.fire('message', frame({
+      type: 'error',
+      error: { message: 'Invalid language alpha2 code', code: 3001 },
+    }));
+    // The same-socket retry went out on a socket the server then closed.
+    expect(sessionUpdates(first)).toHaveLength(2);
+    first.fire('close');
+
+    expect(seq.sockets).toHaveLength(2);
+    const second = seq.sockets[1];
+    second.fire('open');
+    second.fire('message', frame({ type: 'session.created', session: {} }));
+    second.fire('message', frame({ type: 'session.updated', session: {} }));
+    await startPromise;
+
+    expect(Object.keys(sessionUpdates(second)[0].session).sort()).toEqual([
+      'audio_format',
+      'target_streaming_delay_ms',
+    ]);
+    expect(sentFrames(second).filter((m) => m.type === 'input_audio.append')).toHaveLength(1);
+    expect(svc.currentState).toBe('streaming');
+    expect(rec.errors).toHaveLength(0);
+  });
+
+  it('fails when the reconnect after a refusal is refused or hung up on as well', async () => {
+    const seq = createFakeWsSequence();
+    const svc = new VoxtralRealtimeClient(seq.factory);
+
+    const startPromise = svc.start({ apiKey: 'sk', languages: ['fr'] }, recording().callbacks);
+    seq.sockets[0].fire('open');
+    seq.sockets[0].fire('message', frame({ type: 'session.created', session: {} }));
+    seq.sockets[0].fire('message', frame({ type: 'error', error: { message: 'no hints', code: 1 } }));
+    seq.sockets[0].fire('close');
+    seq.sockets[1].fire('open');
+    seq.sockets[1].fire('message', frame({ type: 'session.created', session: {} }));
+    seq.sockets[1].fire('message', frame({ type: 'error', error: { message: 'no session', code: 2 } }));
+
+    await expect(startPromise).rejects.toThrow(/no session/);
+    expect(seq.sockets).toHaveLength(2);
+    expect(sessionUpdates(seq.sockets[1])).toHaveLength(1);
+  });
+
+  it('gives up when the reconnect is hung up on too', async () => {
+    const seq = createFakeWsSequence();
+    const svc = new VoxtralRealtimeClient(seq.factory);
+
+    const startPromise = svc.start({ apiKey: 'sk', languages: ['fr'] }, recording().callbacks);
+    seq.sockets[0].fire('open');
+    seq.sockets[0].fire('close');
+    seq.sockets[1].fire('open');
+    seq.sockets[1].fire('close');
+
+    await expect(startPromise).rejects.toThrow(/closed before session/);
+    expect(seq.sockets).toHaveLength(2);
+  });
+
+  it('does not reconnect for a socket that never got to send hints', async () => {
+    const seq = createFakeWsSequence();
+    const svc = new VoxtralRealtimeClient(seq.factory);
+
+    // Closed before open — a refused key, a dead network. Not the hints.
+    const startPromise = svc.start({ apiKey: 'sk', languages: ['fr'] }, recording().callbacks);
+    seq.sockets[0].fire('close');
+
+    await expect(startPromise).rejects.toThrow(/closed before session/);
+    expect(seq.sockets).toHaveLength(1);
+  });
+
+  it('sends audio anyway when session.updated never comes, and survives a late refusal', async () => {
+    jest.useFakeTimers();
+    try {
+      const fake = createFakeWs();
+      const svc = new VoxtralRealtimeClient(fake.factory);
+      const rec = recording();
+
+      const startPromise = svc.start({ apiKey: 'sk', languages: ['fr'] }, rec.callbacks);
+      svc.feedAudio('AAAA');
+      fake.ws.fire('open');
+      fake.ws.fire('message', frame({ type: 'session.created', session: {} }));
+      jest.advanceTimersByTime(1_000);
+      await startPromise;
+
+      expect(svc.currentState).toBe('streaming');
+      expect(sentFrames(fake.ws).filter((m) => m.type === 'input_audio.append')).toHaveLength(1);
+
+      // The refusal arrives after audio: too late to retry, and not fatal —
+      // the session runs on its defaults.
+      fake.ws.fire('message', frame({ type: 'error', error: { message: 'bad language', code: 1 } }));
+      expect(rec.errors).toHaveLength(0);
+      expect(svc.currentState).toBe('streaming');
+
+      // That licence is spent: the next error is a real one.
+      fake.ws.fire('message', frame({ type: 'error', error: { message: 'Server overload', code: 2 } }));
+      expect(rec.errors).toHaveLength(1);
+      expect(svc.currentState).toBe('closed');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keeps the socket on the documented "fields cannot be changed" refusal', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    await handshake(fake, svc, rec, { sessionMode: true });
+
+    fake.ws.fire('message', frame({
+      type: 'error',
+      error: { message: 'Session fields cannot be changed after audio has started.', code: 1 },
+    }));
+
+    expect(rec.errors).toHaveLength(0);
+    expect(svc.currentState).toBe('streaming');
+    fake.ws.fire('message', frame({ type: 'transcription.text.delta', text: 'still here' }));
+    expect(rec.partials).toEqual(['still here']);
+  });
+
+  it('once words arrive, an error is no longer taken for a refused hint', async () => {
+    jest.useFakeTimers();
+    try {
+      const fake = createFakeWs();
+      const svc = new VoxtralRealtimeClient(fake.factory);
+      const rec = recording();
+
+      const startPromise = svc.start({ apiKey: 'sk', languages: ['fr'] }, rec.callbacks);
+      fake.ws.fire('open');
+      fake.ws.fire('message', frame({ type: 'session.created', session: {} }));
+      jest.advanceTimersByTime(1_000);
+      await startPromise;
+
+      fake.ws.fire('message', frame({ type: 'transcription.text.delta', text: 'bonjour' }));
+      fake.ws.fire('message', frame({ type: 'error', error: { message: 'Server overload', code: 2 } }));
+
+      expect(rec.errors).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('reads an object-valued error message instead of reporting code only', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+
+    const startPromise = svc.start({ apiKey: 'sk' }, recording().callbacks);
+    fake.ws.fire('open');
+    fake.ws.fire('message', frame({
+      type: 'error',
+      error: { message: { detail: 'extra_forbidden' }, code: 3001 },
+    }));
+
+    await expect(startPromise).rejects.toThrow(/extra_forbidden/);
+  });
+});
+
+describe('VoxtralRealtimeClient — language tag', () => {
+  it('reads audio_language from transcription.language', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    await handshake(fake, svc, rec);
+
+    fake.ws.fire('message', frame({ type: 'transcription.language', audio_language: 'fr' }));
+    fake.ws.fire('message', frame({ type: 'transcription.done', text: 'bonjour' }));
+
+    expect(rec.finals).toEqual([{ text: 'bonjour', language: 'fr' }]);
+  });
+
+  it('still reads the old `language` spelling of that event', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    await handshake(fake, svc, rec);
+
+    fake.ws.fire('message', frame({ type: 'transcription.language', language: 'es' }));
+    fake.ws.fire('message', frame({ type: 'transcription.done', text: 'hola' }));
+
+    expect(rec.finals).toEqual([{ text: 'hola', language: 'es' }]);
+  });
+
+  it('reads the language carried on transcription.done, and prefers it', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    await handshake(fake, svc, rec);
+
+    fake.ws.fire('message', frame({ type: 'transcription.language', audio_language: 'es' }));
+    fake.ws.fire('message', frame({ type: 'transcription.done', text: 'bonjour', language: 'fr' }));
+
+    expect(rec.finals).toEqual([{ text: 'bonjour', language: 'fr' }]);
+  });
+
+  it('a null language on transcription.done leaves the earlier reading standing', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    await handshake(fake, svc, rec);
+
+    fake.ws.fire('message', frame({ type: 'transcription.language', audio_language: 'es' }));
+    fake.ws.fire('message', frame({ type: 'transcription.done', text: 'hola', language: null }));
+
+    expect(rec.finals).toEqual([{ text: 'hola', language: 'es' }]);
+  });
+
+  it('hands the done language to closeSegment() without leaking it into the next segment', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    await handshake(fake, svc, rec, { sessionMode: true });
+
+    fake.ws.fire('message', frame({ type: 'transcription.text.delta', text: 'bonjour' }));
+    const first = svc.closeSegment();
+    fake.ws.fire('message', frame({ type: 'transcription.done', text: 'Bonjour.', language: 'fr' }));
+    await expect(first.final).resolves.toEqual({ text: 'Bonjour.', language: 'fr' });
+
+    fake.ws.fire('message', frame({ type: 'transcription.text.delta', text: 'hello' }));
+    const second = svc.closeSegment();
+    expect(second.language).toBeUndefined();
+    fake.ws.fire('message', frame({ type: 'transcription.done', text: 'Hello.' }));
+    await expect(second.final).resolves.toEqual({ text: 'Hello.', language: undefined });
+  });
+});
+
+describe('VoxtralRealtimeClient — events it does not use', () => {
+  it('ignores flush_done and turn.* without taking them for a segment end', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    clearLogs();
+    await handshake(fake, svc, rec, { sessionMode: true });
+
+    fake.ws.fire('message', frame({ type: 'transcription.text.delta', text: 'one two' }));
+    const closing = svc.closeSegment();
+    for (const type of [
+      'transcription.flush_done',
+      'turn.start',
+      'turn.eager_end',
+      'turn.resume',
+      'turn.end',
+      'transcription.segment',
+    ]) {
+      fake.ws.fire('message', frame({ type, text: 'not a final', time_s: 1 }));
+    }
+
+    expect(rec.finals).toHaveLength(0);
+    expect(rec.errors).toHaveLength(0);
+    expect(svc.currentState).toBe('streaming');
+    expect(warnings().filter((m) => m.includes('unknown server event'))).toHaveLength(0);
+
+    // The legacy pair is still what closes a segment.
+    expect(sentFrames(fake.ws).filter((m) => m.type === 'input_audio.flush')).toHaveLength(1);
+    expect(sentFrames(fake.ws).some((m) => m.type === 'input_audio.flush_now')).toBe(false);
+    fake.ws.fire('message', frame({ type: 'transcription.done', text: 'One, two.' }));
+    await expect(closing.final).resolves.toMatchObject({ text: 'One, two.' });
+  });
+
+  it('logs an unknown event type once, however often it arrives', async () => {
+    const fake = createFakeWs();
+    const svc = new VoxtralRealtimeClient(fake.factory);
+    const rec = recording();
+    clearLogs();
+    await handshake(fake, svc, rec, { sessionMode: true });
+
+    for (let i = 0; i < 3; i++) {
+      fake.ws.fire('message', frame({ type: 'transcription.something_new' }));
+    }
+    fake.ws.fire('message', frame({ type: 'another.thing' }));
+
+    const unknown = warnings().filter((m) => m.includes('unknown server event'));
+    expect(unknown).toHaveLength(2);
+    expect(unknown[0]).toContain('transcription.something_new');
+    expect(unknown[1]).toContain('another.thing');
+    expect(rec.errors).toHaveLength(0);
+    expect(svc.currentState).toBe('streaming');
   });
 });

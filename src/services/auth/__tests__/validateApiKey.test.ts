@@ -67,6 +67,80 @@ describe('isSendableKey — what may become an Authorization header', () => {
   });
 });
 
+/** What the validator puts on the wire — enough to tell the two probes apart. */
+interface KeyRequest {
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly body?: string;
+}
+
+const MODELS_URL = 'https://api.mistral.ai/v1/models';
+const CHAT_URL = 'https://api.mistral.ai/v1/chat/completions';
+const GOOD_KEY = 'K7fQ2mXp9LzR4tYw8NcV5bH3jD6gS1aE';
+
+describe('validateMistralApiKey — a key that lists models may still be unable to use one', () => {
+  const realFetch = globals.fetch;
+  afterEach(() => { globals.fetch = realFetch; });
+
+  /** A Mistral that answers each endpoint with a fixed status, or fails it. */
+  function mistral(models: number, chat: number | Error) {
+    const spy = jest.fn(async (url: string, _init: KeyRequest) => {
+      if (url === MODELS_URL) return { status: models };
+      if (chat instanceof Error) throw chat;
+      return { status: chat };
+    });
+    globals.fetch = spy;
+    return spy;
+  }
+
+  it('reports a Free-mode key as having no API access, not as valid', async () => {
+    // Documented: such keys can be created and can list models; model
+    // requests fail with 402 (code 2314) until billing is set up.
+    mistral(200, 402);
+    await expect(validateMistralApiKey(GOOD_KEY)).resolves.toEqual({ status: 'noApiAccess' });
+  });
+
+  it('asks for exactly one token of chat, with the same key, after the models check', async () => {
+    const spy = mistral(200, 200);
+
+    await expect(validateMistralApiKey(`  ${GOOD_KEY}\n`)).resolves.toEqual({ status: 'ok' });
+
+    expect(spy.mock.calls.map(([url]) => url)).toEqual([MODELS_URL, CHAT_URL]);
+    const [, init] = spy.mock.calls[1];
+    expect(init.method).toBe('POST');
+    expect(init.headers.Authorization).toBe(`Bearer ${GOOD_KEY}`);
+    expect(JSON.parse(init.body ?? '{}')).toMatchObject({ max_tokens: 1 });
+  });
+
+  it('never asks a rejected key for chat', async () => {
+    const spy = mistral(401, 200);
+
+    await expect(validateMistralApiKey(GOOD_KEY)).resolves.toEqual({ status: 'invalid' });
+
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads a 402 from the models endpoint itself the same way', async () => {
+    mistral(402, 200);
+    await expect(validateMistralApiKey(GOOD_KEY)).resolves.toEqual({ status: 'noApiAccess' });
+  });
+
+  it.each([429, 400, 404, 422, 500, 503])(
+    'does not fail a key that authenticated because the chat probe answered %i',
+    async (status) => {
+      // None of these is about billing. The key already passed the check
+      // that is about the key; doubt resolves in its favour.
+      mistral(200, status);
+      await expect(validateMistralApiKey(GOOD_KEY)).resolves.toEqual({ status: 'ok' });
+    },
+  );
+
+  it('does not fail a key that authenticated because the chat probe never answered', async () => {
+    mistral(200, new Error('Network request failed'));
+    await expect(validateMistralApiKey(GOOD_KEY)).resolves.toEqual({ status: 'ok' });
+  });
+});
+
 describe('validateMistralApiKey — malformed never reaches the network', () => {
   const realFetch = globals.fetch;
   afterEach(() => { globals.fetch = realFetch; });

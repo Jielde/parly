@@ -18,9 +18,15 @@ import { haptics } from '../haptics';
 interface SwapButtonProps {
   readonly disabled: boolean;
   readonly onPress: () => void;
+  /** Spoken name, in the app language. The glyph has no words of its own. */
+  readonly accessibilityLabel: string;
 }
 
-export function SwapButton({ disabled, onPress }: SwapButtonProps): React.JSX.Element {
+export function SwapButton({
+  disabled,
+  onPress,
+  accessibilityLabel,
+}: SwapButtonProps): React.JSX.Element {
   const rot = useSharedValue(0);
   const press = useSharedValue(0);
 
@@ -45,10 +51,11 @@ export function SwapButton({ disabled, onPress }: SwapButtonProps): React.JSX.El
         onPressOut={() => { press.value = withSpring(0, motion.springSnappy); }}
         onPress={handle}
         disabled={disabled}
-        hitSlop={16}
+        hitSlop={8}
         accessibilityRole="button"
-        accessibilityLabel="Swap languages"
-        accessibilityState={{ disabled }}>
+        accessibilityLabel={accessibilityLabel}
+        accessibilityState={{ disabled }}
+        style={styles.hit}>
         <Animated.View style={[styles.btn, animated, disabled && styles.btnDisabled]}>
           <Text variant="body" tone={disabled ? 'fgGhost' : 'fgMuted'} style={styles.glyph}>
             ⇅
@@ -63,7 +70,15 @@ const styles = StyleSheet.create({
   row: {
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 8,
+    paddingVertical: 2,
+  },
+  // The drawn circle stays 36; the touch box around it is a real 48, so it
+  // does not depend on hitSlop reaching outside the row.
+  hit: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   btn: {
     width: 36,
@@ -73,7 +88,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: 'transparent',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: color.hairline,
+    borderColor: color.hairlineStrong,
   },
   btnDisabled: {
     opacity: 0.4,

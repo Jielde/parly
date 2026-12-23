@@ -23,11 +23,20 @@
 //      apply here because the views are never unmounted; we only
 //      translate them off-screen on close.
 //   2) Bottom-anchored content shifting when its measured height changed
-//      mid-animation — we cache the exclude-language during render via a
-//      ref so the list stays byte-identical through close.
+//      mid-animation — we cache what the list is built from (excluded
+//      language, selection, shortcuts) during render via a ref so the list
+//      stays byte-identical through close.
+//
+// Because it is not a native dialog, Android's Back button knows nothing
+// about it: the sheet listens for Back itself while it is open, or Back
+// would act on the screen underneath and leave the conversation.
+//
+// What the list contains and how it is ordered is `buildPickerList`
+// (languageList.ts); this file is the sheet around it.
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BackHandler,
   Dimensions,
   Pressable,
   ScrollView,
@@ -45,30 +54,40 @@ import { Text } from './Text';
 import { color, radius, space } from '../theme';
 import { haptics } from '../haptics';
 import { LANGUAGES } from '../../app/languages';
+import {
+  deviceLocale,
+  languageNameIn,
+  primaryLanguage,
+  uiStrings,
+  useUiLanguage,
+} from '../../i18n/ui';
 import { log } from '../../services/log/logStore';
-import type { Language } from '../../app/types';
+import { buildPickerList, type PickerRow } from './languageList';
 
 interface LanguagePickerSheetProps {
   readonly visible: boolean;
   /** Which edge the picker docks to. Defaults to 'bottom'. */
   readonly side?: 'top' | 'bottom';
   readonly excludeCode?: string;     // hide language already used by the other slot
+  /** The language this slot holds now: marked in the list and pinned first. */
+  readonly selectedCode?: string;
+  /** More languages to pin on top, most wanted first (the current pair, say).
+   *  The app language and the phone's language are always added after them. */
+  readonly suggestedCodes?: readonly string[];
+  /** Language of the sheet's own words (title, search, headings, language
+   *  names). Defaults to the app language. The partner's sheet passes the
+   *  partner's language; one the interface does not ship in reads in English. */
+  readonly uiLanguage?: string;
   readonly onSelect: (code: string) => void;
   readonly onClose: () => void;
 }
 
-const SCRIPT_GROUPS: { readonly title: string; readonly codes: readonly string[] }[] = [
-  {
-    title: 'Latin',
-    codes: ['es', 'en', 'fr', 'de', 'it', 'pt', 'nl', 'pl', 'cs', 'tr', 'sv', 'no', 'da', 'fi', 'ro', 'hu', 'sw', 'vi', 'id'],
-  },
-  { title: 'Cyrillic', codes: ['ru', 'uk'] },
-  { title: 'Greek', codes: ['el'] },
-  { title: 'Arabic / Hebrew', codes: ['ar', 'he', 'fa', 'ur'] },
-  { title: 'Devanagari / Bengali', codes: ['hi', 'bn'] },
-  { title: 'CJK', codes: ['zh', 'ja', 'ko'] },
-  { title: 'Thai', codes: ['th'] },
-];
+/** What the list is built from, held still while the sheet slides out. */
+interface ListSource {
+  readonly excludeCode: string | undefined;
+  readonly selectedCode: string | undefined;
+  readonly suggestedCodes: readonly string[];
+}
 
 // Off-screen distance used to park the sheet when not visible. Using the
 // full screen height guarantees the sheet is fully out of view regardless
@@ -82,20 +101,61 @@ export function LanguagePickerSheet({
   visible,
   side = 'bottom',
   excludeCode,
+  selectedCode,
+  suggestedCodes,
+  uiLanguage,
   onSelect,
   onClose,
 }: LanguagePickerSheetProps): React.JSX.Element {
   const insets = useSafeAreaInsets();
   const [filter, setFilter] = useState('');
 
-  // Snapshot `excludeCode` during render via a ref. An effect would update
-  // AFTER the first paint, briefly rendering with the exclude not applied,
-  // which the bottom-anchored sheet translates into a top-edge jump.
-  const cachedExcludeRef = useRef<string | undefined>(excludeCode);
-  if (visible) {
-    cachedExcludeRef.current = excludeCode;
+  const appLanguage = useUiLanguage();
+  // '' is a speaker who has not chosen yet: no language to prefer.
+  const sheetLanguage = uiLanguage ? uiLanguage : appLanguage;
+  const strings = uiStrings(sheetLanguage);
+
+  // The shortcuts: this slot's language, whatever the caller added, then the
+  // two languages this phone's owner most likely speaks.
+  const shortcuts = [
+    selectedCode ?? '',
+    ...(suggestedCodes ?? []),
+    appLanguage,
+    primaryLanguage(deviceLocale()),
+  ].join(',');
+
+  // Snapshot the list's inputs during render via a ref. An effect would
+  // update AFTER the first paint, briefly rendering with the exclude not
+  // applied, which the bottom-anchored sheet translates into a top-edge jump.
+  // Choosing a language changes the selection in the same breath as it hides
+  // the sheet, so the closing list keeps the mark where it was.
+  const sourceRef = useRef<ListSource>({
+    excludeCode,
+    selectedCode,
+    suggestedCodes: shortcuts.split(','),
+  });
+  const shortcutsRef = useRef(shortcuts);
+  if (visible && (
+    sourceRef.current.excludeCode !== excludeCode ||
+    sourceRef.current.selectedCode !== selectedCode ||
+    shortcutsRef.current !== shortcuts
+  )) {
+    sourceRef.current = { excludeCode, selectedCode, suggestedCodes: shortcuts.split(',') };
+    shortcutsRef.current = shortcuts;
   }
-  const frozenExclude = cachedExcludeRef.current;
+  const source = sourceRef.current;
+
+  // Android Back closes the sheet instead of acting on the screen under it.
+  // Registered only while open, and after the navigator's own listener, so
+  // this one is asked first.
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      onClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible, onClose]);
 
   // Reset the search filter on the false → true transition only. Closing
   // keeps the filter so the list size doesn't change mid-slide-out.
@@ -134,25 +194,28 @@ export function LanguagePickerSheet({
   }));
 
   // ── List composition ──────────────────────────────────────────────────────
-  const filterLower = filter.trim().toLowerCase();
+  const list = useMemo(
+    () =>
+      buildPickerList({
+        languages: LANGUAGES,
+        nameOf: code => languageNameIn(strings, code),
+        excludeCode: source.excludeCode,
+        suggestedCodes: source.suggestedCodes,
+        filter,
+        locale: sheetLanguage,
+      }),
+    [strings, source, filter, sheetLanguage],
+  );
 
-  const groups = useMemo(() => {
-    return SCRIPT_GROUPS.map(g => {
-      const codes = g.codes
-        .filter(c => c !== frozenExclude)
-        .map(c => LANGUAGES.find(l => l.code === c))
-        .filter((l): l is Language => l !== undefined)
-        .filter(l => {
-          if (filterLower === '') return true;
-          return (
-            l.name.toLowerCase().includes(filterLower) ||
-            l.endonym.toLowerCase().includes(filterLower) ||
-            l.code.toLowerCase().includes(filterLower)
-          );
-        });
-      return { ...g, languages: codes };
-    }).filter(g => g.languages.length > 0);
-  }, [frozenExclude, filterLower]);
+  const renderRow = (row: PickerRow, group: string) => (
+    <LanguageRow
+      key={`${group}-${row.language.code}`}
+      row={row}
+      selected={row.language.code === source.selectedCode}
+      accessibilityLabel={strings.picker.choose(row.label)}
+      onPress={() => onSelect(row.language.code)}
+    />
+  );
 
   // Per-side styling. The sheet container's docking edge, rounded corners,
   // and safe-area padding all flip. The inner CONTENT (handle, search,
@@ -181,7 +244,7 @@ export function LanguagePickerSheet({
           style={StyleSheet.absoluteFillObject}
           onPress={onClose}
           accessibilityRole="button"
-          accessibilityLabel="Close picker"
+          accessibilityLabel={strings.picker.close}
         />
       </Animated.View>
 
@@ -199,23 +262,24 @@ export function LanguagePickerSheet({
           <Pressable
             onPress={onClose}
             accessibilityRole="button"
-            accessibilityLabel="Close"
+            accessibilityLabel={strings.picker.close}
             hitSlop={8}>
             <View style={styles.handle} />
           </Pressable>
           <View style={styles.searchWrap}>
-            <Text variant="caption" tone="fgFaint" style={styles.searchLabel}>
-              CHOOSE LANGUAGE
+            <Text variant="caption" tone="fgMuted" style={styles.searchLabel}>
+              {strings.picker.title.toUpperCase()}
             </Text>
             {/* No search field on the top-side sheet: the system keyboard
                 opens unrotated at the BOTTOM of the phone — the partner
-                physically cannot type from their seat. 32 languages
-                group-scroll fine. */}
+                physically cannot type from their seat. Their shortcuts and
+                32 sorted languages scroll fine. */}
             {side !== 'top' && (
               <TextInput
                 style={styles.search}
-                placeholder="Search — English, Español, 日本語…"
-                placeholderTextColor={color.fgGhost}
+                placeholder={strings.picker.searchPlaceholder}
+                placeholderTextColor={color.fgMuted}
+                accessibilityLabel={strings.picker.searchPlaceholder}
                 value={filter}
                 onChangeText={setFilter}
                 autoCapitalize="none"
@@ -227,19 +291,28 @@ export function LanguagePickerSheet({
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.list}>
-            {groups.map(g => (
-              <View key={g.title} style={styles.group}>
-                <Text variant="caption" tone="fgGhost" style={styles.groupTitle}>
-                  {g.title.toUpperCase()}
+            {list.suggested.length > 0 && (
+              <View style={styles.group}>
+                <Text variant="caption" tone="fgFaint" style={styles.groupTitle}>
+                  {strings.picker.suggested.toUpperCase()}
                 </Text>
-                {g.languages.map(l => (
-                  <LanguageRow key={l.code} language={l} onPress={() => onSelect(l.code)} />
-                ))}
+                {list.suggested.map(row => renderRow(row, 'suggested'))}
               </View>
-            ))}
-            {groups.length === 0 && (
-              <Text variant="body" tone="fgFaint" style={styles.empty}>
-                No matches.
+            )}
+            {list.all.length > 0 && (
+              <View style={styles.group}>
+                {/* Only a heading when there is another group to tell it from. */}
+                {list.suggested.length > 0 && (
+                  <Text variant="caption" tone="fgFaint" style={styles.groupTitle}>
+                    {strings.picker.all.toUpperCase()}
+                  </Text>
+                )}
+                {list.all.map(row => renderRow(row, 'all'))}
+              </View>
+            )}
+            {list.all.length === 0 && (
+              <Text variant="body" tone="fgMuted" style={styles.empty}>
+                {strings.picker.empty}
               </Text>
             )}
           </ScrollView>
@@ -250,12 +323,17 @@ export function LanguagePickerSheet({
 }
 
 function LanguageRow({
-  language,
+  row,
+  selected,
+  accessibilityLabel,
   onPress,
 }: {
-  readonly language: Language;
+  readonly row: PickerRow;
+  readonly selected: boolean;
+  readonly accessibilityLabel: string;
   readonly onPress: () => void;
 }): React.JSX.Element {
+  const { language, label } = row;
   const handle = () => {
     log.info(`[picker] row tap code=${language.code} name=${language.name}`);
     haptics.tick();
@@ -264,15 +342,24 @@ function LanguageRow({
   return (
     <Pressable
       onPress={handle}
-      style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
+      style={({ pressed }) => [
+        styles.row,
+        selected && styles.rowSelected,
+        pressed && styles.rowPressed,
+      ]}
       accessibilityRole="button"
-      accessibilityLabel={`Choose ${language.name}`}>
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ selected }}>
       <Text style={styles.rowEmoji}>{language.emoji}</Text>
       <View style={styles.rowText}>
         <Text variant="body" tone="fg">{language.endonym}</Text>
-        <Text variant="bodySmall" tone="fgFaint">{language.name}</Text>
+        <Text variant="bodySmall" tone="fgMuted">{label}</Text>
       </View>
-      <Text variant="serifSmall" tone="fgGhost">{language.code.toLowerCase()}</Text>
+      {selected ? (
+        <View style={styles.selectedDot} />
+      ) : (
+        <Text variant="serifSmall" tone="fgGhost">{language.code.toLowerCase()}</Text>
+      )}
     </Pressable>
   );
 }
@@ -358,6 +445,18 @@ const styles = StyleSheet.create({
   },
   rowPressed: {
     backgroundColor: color.surface2,
+  },
+  // The language this slot holds now: the same quiet fill and seafoam dot a
+  // selected choice has in Settings.
+  rowSelected: {
+    backgroundColor: color.surface1,
+  },
+  selectedDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: color.ok,
+    marginRight: 2,
   },
   rowEmoji: {
     fontSize: 22,

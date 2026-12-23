@@ -752,3 +752,37 @@ describe('SileroVadService energy hysteresis', () => {
     }
   });
 });
+
+// ── Model input framing ──────────────────────────────────────────────────────
+
+describe('SileroVadService — what the model is actually fed', () => {
+  it('prefixes every frame with the last 64 samples of the one before', async () => {
+    // Without that context Silero v5 answers ~0.001 to everything, which is
+    // how hands-free never heard a quiet microphone on device.
+    // SAFETY: jest.setup.js replaces the package with { Tensor: jest.fn() }.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const tensor = require('onnxruntime-react-native').Tensor as jest.Mock;
+    tensor.mockClear();
+    const svc = new SileroVadService({}, makeSessionFactory(makeOrtSession([0, 0])));
+    await svc.initialize();
+
+    const first = voice();
+    svc.feedFrame(first);
+    svc.feedFrame(silence());
+    for (let i = 0; i < 32; i++) await Promise.resolve();
+
+    const inputs = tensor.mock.calls.filter((call) => call[2].length === 2);
+    expect(inputs).toHaveLength(2);
+    for (const call of inputs) expect(call[2]).toEqual([1, 576]);
+
+    // SAFETY: runFrame passes the Float32Array it framed as the second argument.
+    const firstInput = inputs[0][1] as Float32Array;
+    expect(Array.from(firstInput.subarray(0, 64))).toEqual(new Array(64).fill(0));
+    expect(firstInput[64 + 100]).toBeCloseTo(first[100] / 32768, 6);
+
+    // SAFETY: as above.
+    const secondInput = inputs[1][1] as Float32Array;
+    expect(secondInput[0]).toBeCloseTo(first[512 - 64] / 32768, 6);
+    expect(secondInput[63]).toBeCloseTo(first[511] / 32768, 6);
+  });
+});
