@@ -188,7 +188,7 @@ Latency had three rounds of on-device measurement, broken down per link. Accurac
 
 ## Saved conversations
 
-`recordConversations` watches the conversation store and hands every finished turn to `historyStore`, so neither turn-taking mode knows it is being saved. A turn joins the latest conversation unless more than 15 minutes passed or the owner emptied the screen. Each conversation is one JSON file in the app's private folder (`conversationFiles.ts`), written beside and then renamed over; nothing said is logged, only file counts. `summarizer.ts` sends one conversation to Mistral Small when the owner asks, never by itself. Its summary records how many turns it covered, so the screen can say when the conversation went on after it.
+`recordConversations` watches the conversation store and hands every finished turn to `historyStore`, so neither turn-taking mode knows it is being saved. A turn joins the latest conversation unless more than 15 minutes passed, the app was restarted or the owner emptied the screen. Each conversation is one JSON file in the app's private folder (`conversationFiles.ts`), written beside and then renamed over; nothing said is logged, only file counts. `summarizer.ts` sends one conversation to Mistral Small when the owner asks, never by itself. Its summary records how many turns it covered, so the screen can say when the conversation went on after it.
 
 ## Key design decisions
 

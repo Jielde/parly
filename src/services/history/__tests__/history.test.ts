@@ -92,9 +92,11 @@ describe('saved conversations', () => {
     const reopened = createHistoryStore(conversationFilesOn(disk.fs));
     await reopened.getState().load();
     expect(reopened.getState().conversations).toEqual(history.getState().conversations);
-    // And the same conversation goes on after the restart.
+    // The screen is empty after a restart: what is said next is a new
+    // conversation, however soon, and the one after it continues that.
     reopened.getState().record(saved('c', T0 + 120_000));
-    expect(reopened.getState().conversations.map((c) => c.turns.length)).toEqual([3]);
+    reopened.getState().record(saved('d', T0 + 130_000));
+    expect(reopened.getState().conversations.map((c) => c.turns.length)).toEqual([2, 2]);
   });
 
   it('leaves out failed and empty turns, and everything while switched off', () => {
@@ -124,7 +126,7 @@ describe('saved conversations', () => {
     const slow = createHistoryStore(conversationFilesOn(disk.fs));
     slow.getState().record(saved('new', T0 + 1000));
     await slow.getState().load();
-    expect(slow.getState().conversations.map((c) => c.turns.map((t) => t.id))).toEqual([['old', 'new']]);
+    expect(slow.getState().conversations.map((c) => c.turns.map((t) => t.id))).toEqual([['new'], ['old']]);
   });
 
   it('skips a file it cannot read without losing the others', async () => {

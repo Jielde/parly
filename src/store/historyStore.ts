@@ -31,7 +31,7 @@ interface HistoryActions {
 const newestFirst = (a: SavedConversation, b: SavedConversation) => lastTurnAt(b) - lastTurnAt(a);
 
 export function createHistoryStore(files: ConversationFiles) {
-  // Turns finished before the files were read: they may continue one of them.
+  // Turns finished before the files were read, kept until the list is there.
   let waiting: SavedTurn[] = [];
   let closedId: string | null = null;
   let loading: Promise<void> | null = null;
@@ -60,6 +60,8 @@ export function createHistoryStore(files: ConversationFiles) {
           })
           .then((saved) => {
             set({ conversations: [...saved].sort(newestFirst), loaded: true });
+            // The app starts with an empty screen, so with a new conversation.
+            get().closeCurrent();
             const early = waiting;
             waiting = [];
             for (const turn of early) get().record(turn);
