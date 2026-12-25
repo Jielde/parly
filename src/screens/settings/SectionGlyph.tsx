@@ -4,7 +4,7 @@ import Svg, { Circle, Path, Rect } from 'react-native-svg';
 import { color, space } from '../../ui';
 
 /** What a section of the settings page holds, as its caption's pictogram. */
-export type SectionGlyphName = 'people' | 'earphone' | 'sliders' | 'key' | 'help' | 'history';
+export type SectionGlyphName = 'people' | 'languages' | 'earphone' | 'sliders' | 'key' | 'help' | 'history';
 
 /** The strokes of one pictogram, on a 24 by 24 grid. */
 function drawing(name: SectionGlyphName): React.JSX.Element {
@@ -16,6 +16,13 @@ function drawing(name: SectionGlyphName): React.JSX.Element {
           <Path d="M3 20v-1a6 6 0 0 1 12 0v1" />
           <Path d="M15.5 5.2a3.2 3.2 0 0 1 0 5.6" />
           <Path d="M17.5 13.6a6 6 0 0 1 3.5 5.4v1" />
+        </>
+      );
+    case 'languages':
+      return (
+        <>
+          <Path d="M4 5h9a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 13 13H8l-3 3v-3H4a1.5 1.5 0 0 1-1.5-1.5v-5A1.5 1.5 0 0 1 4 5z" />
+          <Path d="M17.5 9H20a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 20 17h-1v3l-3-3h-4" />
         </>
       );
     case 'earphone':
@@ -62,7 +69,7 @@ function drawing(name: SectionGlyphName): React.JSX.Element {
 }
 
 /**
- * The small line drawing before a section's caption: one hand for all six
+ * The small line drawing before a section's caption: one hand for all seven
  * (one stroke, round caps, no fill), in the caption's own grey so it marks
  * the section without competing with the colours that mean something on the
  * page. Decorative: the caption beside it says the same thing, so a screen

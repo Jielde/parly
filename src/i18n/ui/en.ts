@@ -56,6 +56,14 @@ export const en = {
     namesLabel: 'Names of the people in the conversation',
     namesHint:
       'Optional. Write the names of the people talking, spelled the way you want to see them, separated by commas. Names are what speech recognition gets wrong most often, and this list is what it corrects towards.',
+    secondLanguage: {
+      section: 'Languages',
+      label: 'The other person may also speak',
+      none: 'None',
+      hint:
+        'For someone who switches between two languages, like a receptionist using English and Japanese. Both are translated into yours, and what you say is translated into the one they used last. To speak one of their languages yourself, hold your button: in hands-free, Parly would take you for the other person.',
+      remove: 'Remove this language',
+    },
     earphone: {
       section: 'Earphone',
       label: 'Translation in your earphone',

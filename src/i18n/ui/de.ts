@@ -52,6 +52,14 @@ export const de: UiStrings = {
     namesLabel: 'Namen der Personen im Gespräch',
     namesHint:
       'Optional. Schreiben Sie die Namen der Sprechenden so, wie sie angezeigt werden sollen, durch Kommas getrennt. Namen versteht die Spracherkennung am häufigsten falsch; anhand dieser Liste werden sie korrigiert.',
+    secondLanguage: {
+      section: 'Sprachen',
+      label: 'Die andere Person spricht auch',
+      none: 'Keine weitere Sprache',
+      hint:
+        'Für jemanden, der zwischen zwei Sprachen wechselt, etwa an einer Rezeption mit Englisch und Japanisch. Beide werden in Ihre Sprache übersetzt, und was Sie sagen, wird in die zuletzt verwendete übersetzt. Wenn Sie selbst eine dieser Sprachen sprechen möchten, halten Sie Ihre Taste gedrückt: Im Freisprechmodus würde Parly Sie für die andere Person halten.',
+      remove: 'Diese Sprache entfernen',
+    },
     earphone: {
       section: 'Kopfhörer',
       label: 'Übersetzung im Kopfhörer',

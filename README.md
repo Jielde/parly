@@ -14,6 +14,7 @@ What the fork changes:
 - **Hands-free works with Silero VAD v5** — the model needs 64 samples of context in front of every frame; without them it never detected speech.
 - **A sturdier translator stream** — in-stream errors, stalls and deadlines, empty completions, CJK-aware sentence chunking, and prompts tuned for Japanese, Chinese and Korean targets.
 - **The conversation as a thread** — your own sentences on the right in a thin outline, the other person's translations on the left, live dictation written straight into the thread, smaller discs in hands-free, and the language and connection status pinned to each reader's bottom corners.
+- **A guest who switches languages** — set a second language for the other person (a receptionist using English and Japanese, say): both are translated for you, and you are answered for in the one they used last.
 - **Clearer failures** — problems only the phone's owner can fix (key, credit, microphone, missing voice) are shown on the owner's half, notices clear themselves, and hands-free never stops silently. A key without API access is recognised and explained.
 - **An interface language** — setup, settings and the language picker ship in English, French, Japanese, Spanish and German (see `src/i18n/ui`; adding a language is one file and one line). Settings were reorganised for non-technical owners.
 - **Small things** — the screen stays on while the app is open, a visible stop on the discs while a translation is spoken, a TalkBack-operable disc, and a text-to-speech voice picker that prefers the exact locale.

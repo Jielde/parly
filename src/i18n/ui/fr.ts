@@ -52,6 +52,14 @@ export const fr: UiStrings = {
     namesLabel: 'Prénoms des personnes de la conversation',
     namesHint:
       'Facultatif. Écrivez les prénoms des personnes qui parlent, avec l’orthographe que vous voulez voir, séparés par des virgules. Les prénoms sont ce que la reconnaissance vocale comprend le plus mal : elle se corrige d’après cette liste.',
+    secondLanguage: {
+      section: 'Langues',
+      label: 'L’autre personne parle aussi',
+      none: 'Aucune autre langue',
+      hint:
+        'Pour quelqu’un qui passe d’une langue à l’autre, comme un réceptionniste qui parle anglais et japonais. Les deux sont traduites dans votre langue, et vos réponses sont traduites dans la dernière qu’il a utilisée. Pour parler vous-même une de ses langues, maintenez votre bouton : en mains libres, Parly vous prendrait pour l’autre personne.',
+      remove: 'Retirer cette langue',
+    },
     earphone: {
       section: 'Écouteur',
       label: 'Traduction dans l’écouteur',

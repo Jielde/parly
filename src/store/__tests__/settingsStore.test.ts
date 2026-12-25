@@ -54,7 +54,16 @@ describe('decodePersistedSettings', () => {
       sttModel: DEFAULT_VOXTRAL_REALTIME_MODEL,
       appLanguage: 'system',
       earphoneTranslation: false,
+      guestSecondLanguage: '',
     });
+  });
+
+  it('keeps a second guest language this build offers, and nothing else', () => {
+    const stored = (guestSecondLanguage: string | boolean) =>
+      decodePersistedSettings({ ...V0_FILE.state, guestSecondLanguage }).guestSecondLanguage;
+    expect(stored('en')).toBe('en');
+    expect(stored('xx')).toBe('');
+    expect(stored(true)).toBe('');
   });
 
   it('keeps a choice of the legacy model', () => {
@@ -172,6 +181,7 @@ describe('settings on disk', () => {
       sttModel: DEFAULT_VOXTRAL_REALTIME_MODEL,
       appLanguage: 'system',
       earphoneTranslation: false,
+      guestSecondLanguage: '',
     });
   });
 

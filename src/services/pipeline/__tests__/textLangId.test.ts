@@ -1,4 +1,10 @@
-import { classifyPairText, foreignToPair, writtenInScriptOf } from '../textLangId';
+import {
+  classifyPairText,
+  classifyRoomText,
+  foreignToPair,
+  whichLanguage,
+  writtenInScriptOf,
+} from '../textLangId';
 
 // The classifier answers ONE question: which of the two configured pair
 // languages is this transcript written in? It must abstain (null) rather
@@ -225,5 +231,56 @@ describe('foreignToPair — a script nobody in the room writes in', () => {
   it('abstains on text too short to judge', () => {
     expect(foreignToPair('OK', 'ja', 'ko')).toBe(false);
     expect(foreignToPair('Да', 'es', 'en')).toBe(false);
+  });
+});
+
+describe('classifyRoomText — a French owner, a guest using Japanese and English', () => {
+  const vote = (text: string) => classifyRoomText(text, 'fr', ['ja', 'en']);
+
+  it('gives English to the guest, which the French/Japanese pair alone would not', () => {
+    const text = 'Good evening, may I see your passport, please?';
+    expect(classifyPairText(text, 'fr', 'ja')?.side).toBe('a');
+    expect(vote(text)).toEqual({ side: 'b', strength: 'strong', guestIndex: 1 });
+  });
+
+  it('gives Japanese to the guest, and names it', () => {
+    expect(vote('こちらにお名前をお願いします。')).toEqual({
+      side: 'b', strength: 'strong', guestIndex: 0,
+    });
+  });
+
+  it('gives a sentence mixing the two guest languages to the guest', () => {
+    expect(vote('Your room is on the fifth floor. 朝食は7時からです。')?.side).toBe('b');
+    expect(vote('はい、チェックアウトは10時です。Please leave the key at the front desk.')?.side).toBe('b');
+  });
+
+  it('gives French to the owner', () => {
+    expect(vote("Bonjour, j'ai réservé une chambre pour deux nuits.")?.side).toBe('a');
+    expect(vote("Merci. Est-ce qu'il y a le Wi-Fi dans la chambre ?")?.side).toBe('a');
+  });
+
+  it('leans to the owner when French is mixed with both others', () => {
+    expect(vote("Hello, je m'appelle Raphaël. ありがとうございます。")).toEqual({
+      side: 'a', strength: 'weak', guestIndex: null,
+    });
+  });
+
+  it('abstains on what every language shares', () => {
+    expect(vote('OK.')).toBeNull();
+    expect(vote('Taxi?')).toBeNull();
+  });
+
+  it('is exactly the pair classifier when the guest has one language', () => {
+    for (const text of ['Hola, ¿qué tal?', 'How are you?', 'OK', 'Genial.', 'Привет']) {
+      const pair = classifyPairText(text, 'es', 'en');
+      const room = classifyRoomText(text, 'es', ['en']);
+      expect(room && { side: room.side, strength: room.strength }).toEqual(pair);
+    }
+  });
+
+  it('tells two guest languages of the same alphabet apart, or says it cannot', () => {
+    expect(classifyRoomText('Where is the station?', 'ja', ['fr', 'en'])?.guestIndex).toBe(1);
+    expect(classifyRoomText('Madrid', 'ja', ['fr', 'en'])).toMatchObject({ side: 'b', guestIndex: null });
+    expect(whichLanguage('Madrid', ['fr', 'en'])).toBeNull();
   });
 });

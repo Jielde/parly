@@ -161,6 +161,9 @@ export interface OrchestratorConfig {
   /** The people in this conversation — repaired towards in the transcript,
    *  given to the translator as a glossary, and to the transcriber as bias. */
   readonly people?: readonly string[];
+  /** A second language the guest (person_b) may switch to at any moment.
+   *  Omitted or empty means the guest speaks one. */
+  readonly guestSecondLanguage?: string;
 }
 
 export interface OrchestratorDeps {
