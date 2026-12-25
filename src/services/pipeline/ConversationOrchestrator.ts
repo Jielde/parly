@@ -397,7 +397,11 @@ export class ConversationOrchestrator {
       sourceLang: args.sourceLang,
       targetLang: args.targetLang,
       model: cfg.translationModel,
-      context: this.ctx.translationContext(),
+      context: this.ctx.translationContext(
+        args.speakerId === 'person_b'
+          ? this.spokenLanguages(begun).filter((lang) => lang !== args.sourceLang)
+          : [],
+      ),
       onFirstToken: () => {
         this.ctx.deps.tts.prewarm(args.targetLang);
       },

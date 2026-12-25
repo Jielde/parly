@@ -632,7 +632,11 @@ export class HandsFree {
         sourceLang,
         targetLang,
         model: cfg.translationModel,
-        context: this.ctx.translationContext(),
+        context: this.ctx.translationContext(
+          sourceLang === this.hfPairA
+            ? []
+            : this.roomLanguages().filter((lang) => lang !== this.hfPairA && lang !== sourceLang),
+        ),
         onRequestOpen: () => run.noteOpen(Date.now()),
         onFirstToken: () => run.noteFirstToken(Date.now()),
         onDelta: (fullSoFar) => run.noteDelta(fullSoFar),

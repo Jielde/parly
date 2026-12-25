@@ -188,10 +188,14 @@ export class TurnContext {
    * without it, the instruction to interpret rather than transcribe is an
    * invitation to invent. Read at send time, so it never includes the turn
    * being translated.
+   *
+   * `alsoSpoken`: the speaker's languages besides the one the turn is
+   * labelled with.
    */
-  translationContext(): {
+  translationContext(alsoSpoken: readonly string[] = []): {
     names?: readonly string[];
     history?: readonly { source: string; translation: string }[];
+    alsoSpoken?: readonly string[];
   } | undefined {
     const names = this.config?.people ?? [];
     const history = this.store
@@ -199,8 +203,8 @@ export class TurnContext {
       .turns.filter((t) => t.sourceText.length > 0 && t.translatedText.length > 0)
       .slice(-HISTORY_TURNS_AS_CONTEXT)
       .map((t) => ({ source: t.sourceText, translation: t.translatedText }));
-    if (names.length === 0 && history.length === 0) return undefined;
-    return { names, history };
+    if (names.length === 0 && history.length === 0 && alsoSpoken.length === 0) return undefined;
+    return { names, history, alsoSpoken };
   }
 
   /** Level one push-to-talk chunk. Same normalisation as hands-free, minus the

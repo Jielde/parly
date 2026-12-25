@@ -3122,6 +3122,24 @@ describe('a guest with a second language (fr owner, ja guest who also speaks en)
     await o.disableHandsFree();
   });
 
+  it('tells the translator both of the guest\'s languages, and only theirs', async () => {
+    const { m, o, hear, press } = make();
+    const alsoSpoken = () => m.translator.translateStream.mock.calls.at(-1)?.[0].context?.alsoSpoken ?? [];
+    await press('person_b', 'Konnichiwa, do you have a reservation?');
+    expect(alsoSpoken()).toEqual(['ja']);
+    await press('person_b', 'ありがとうございます。');
+    expect(alsoSpoken()).toEqual(['en']);
+    await press('person_a', 'Oui, le voici.');
+    expect(alsoSpoken()).toEqual([]);
+
+    await o.enableHandsFree('fr', 'ja');
+    await hear('Konnichiwa, do you have a reservation?');
+    expect(alsoSpoken()).toEqual(['ja']);
+    await hear('Oui, bien sûr. Le voici.');
+    expect(alsoSpoken()).toEqual([]);
+    await o.disableHandsFree();
+  });
+
   it('hands-free: a tag naming the second language is evidence for the guest', async () => {
     const { o, hear } = make();
     await o.enableHandsFree('fr', 'ja');
