@@ -3067,3 +3067,137 @@ describe('ConversationOrchestrator (nothing said reaches the log)', () => {
     await o.disableHandsFree();
   });
 });
+
+// ── A guest who switches between two languages ───────────────────────────────
+
+describe('a guest with a second language (fr owner, ja guest who also speaks en)', () => {
+  function make(guestSecondLanguage: string | undefined = 'en') {
+    const m = makeMocks();
+    m.translator.translateStream.mockImplementation(async (args) => {
+      args.onSentence('[translated]');
+      args.onDone('[translated]');
+    });
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk', translationModel: 'mistral-small-latest', guestSecondLanguage });
+    const lastTurn = () => {
+      const turn = useConversationStore.getState().turns.at(-1);
+      return turn && [turn.speakerId, turn.sourceLang, turn.targetLang];
+    };
+    const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    return {
+      m,
+      o,
+      lastTurn,
+      hear: async (text: string, tag?: string) => {
+        m.fireVadStart();
+        m.fireVadEnd();
+        m.resolveFlush(text, tag);
+        await wait(320);
+        return lastTurn();
+      },
+      press: async (speakerId: 'person_a' | 'person_b', text: string) => {
+        const [sourceLang, targetLang] = speakerId === 'person_a' ? ['fr', 'ja'] : ['ja', 'fr'];
+        const turn = o.beginTurn({ speakerId, sourceLang, targetLang });
+        await wait(5);
+        m.fireVoxtralFinal(text);
+        await turn;
+        return lastTurn();
+      },
+    };
+  }
+
+  it('hands-free: follows a hotel check-in in three languages', async () => {
+    const { m, o, hear } = make();
+    await o.enableHandsFree('fr', 'ja');
+    expect(m.voxtral.start.mock.calls[0]?.[0].languages).toEqual(['fr', 'ja', 'en']);
+
+    // Nobody has answered yet: the language chosen for the guest.
+    expect(await hear("Bonjour, j'ai réservé une chambre pour deux nuits.")).toEqual(['person_a', 'fr', 'ja']);
+    expect(await hear('Good evening, may I see your passport, please?')).toEqual(['person_b', 'en', 'fr']);
+    // The guest used English, so the answer goes back in English.
+    expect(await hear('Oui, bien sûr. Le voici.')).toEqual(['person_a', 'fr', 'en']);
+    expect(await hear('こちらにお名前をお願いします。')).toEqual(['person_b', 'ja', 'fr']);
+    expect(await hear("Merci. Est-ce qu'il y a le wifi dans la chambre ?")).toEqual(['person_a', 'fr', 'ja']);
+    expect(m.ttsCalls.map((c) => c.language)).toEqual(['ja', 'fr', 'en', 'fr', 'ja']);
+    await o.disableHandsFree();
+  });
+
+  it('tells the translator both of the guest\'s languages, and only theirs', async () => {
+    const { m, o, hear, press } = make();
+    const alsoSpoken = () => m.translator.translateStream.mock.calls.at(-1)?.[0].context?.alsoSpoken ?? [];
+    await press('person_b', 'Konnichiwa, do you have a reservation?');
+    expect(alsoSpoken()).toEqual(['ja']);
+    await press('person_b', 'ありがとうございます。');
+    expect(alsoSpoken()).toEqual(['en']);
+    await press('person_a', 'Oui, le voici.');
+    expect(alsoSpoken()).toEqual([]);
+
+    await o.enableHandsFree('fr', 'ja');
+    await hear('Konnichiwa, do you have a reservation?');
+    expect(alsoSpoken()).toEqual(['ja']);
+    await hear('Oui, bien sûr. Le voici.');
+    expect(alsoSpoken()).toEqual([]);
+    await o.disableHandsFree();
+  });
+
+  it('hands-free: a tag naming the second language is evidence for the guest', async () => {
+    const { o, hear } = make();
+    await o.enableHandsFree('fr', 'ja');
+    expect(await hear('Taxi?', 'en')).toEqual(['person_b', 'en', 'fr']);
+    await o.disableHandsFree();
+  });
+
+  it('hands-free: a second language in its own script is not thrown away as foreign', async () => {
+    const { o, hear } = make('ko');
+    await o.enableHandsFree('fr', 'ja');
+    expect(await hear('안녕하세요, 여권을 보여 주세요.')).toEqual(['person_b', 'ko', 'fr']);
+    await o.disableHandsFree();
+  });
+
+  it('push-to-talk: the guest may use either language and is answered in it', async () => {
+    const { m, press } = make();
+    expect(await press('person_b', 'May I see your passport, please?')).toEqual(['person_b', 'en', 'fr']);
+    expect(m.voxtral.start.mock.calls[0]?.[0].languages).toEqual(['ja', 'en']);
+    // Too short to tell: still in the language they were using.
+    expect(await press('person_b', 'OK.')).toEqual(['person_b', 'en', 'fr']);
+    expect(await press('person_a', 'Oui, le voici.')).toEqual(['person_a', 'fr', 'en']);
+    expect(await press('person_b', 'ありがとうございます。')).toEqual(['person_b', 'ja', 'fr']);
+    expect(await press('person_a', 'Merci beaucoup.')).toEqual(['person_a', 'fr', 'ja']);
+  });
+
+  it('push-to-talk: the owner may mix all three languages', async () => {
+    const { m, press } = make();
+    const mixed = "Hello, je m'appelle Raphaël, ありがとうございます。";
+    expect(await press('person_a', mixed)).toEqual(['person_a', 'fr', 'ja']);
+    expect(m.voxtral.start.mock.calls[0]?.[0].languages).toEqual(['fr', 'ja', 'en']);
+    expect(m.translator.translateStream.mock.calls[0]?.[0].sourceText).toBe(mixed);
+    // Even with nothing of their own language in it.
+    expect(await press('person_a', 'こんにちは、お元気ですか。')).toEqual(['person_a', 'fr', 'ja']);
+  });
+
+  it('forgets the last language with the conversation, and after ten minutes', async () => {
+    const { press } = make();
+    await press('person_b', 'May I see your passport, please?');
+    useConversationStore.getState().clear();
+    expect(await press('person_a', 'Oui, le voici.')).toEqual(['person_a', 'fr', 'ja']);
+
+    await press('person_b', 'May I see your passport, please?');
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => now + 11 * 60_000);
+    try {
+      expect(await press('person_a', 'Oui, le voici.')).toEqual(['person_a', 'fr', 'ja']);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([['none', ''], ["the owner's own", 'fr'], ["the guest's own", 'ja']])(
+    'changes nothing when the second language is %s',
+    async (_name, second) => {
+      const { m, press } = make(second);
+      await press('person_a', 'Oui, le voici.');
+      await press('person_b', 'ありがとうございます。');
+      expect(m.voxtral.start.mock.calls.map(([options]) => options.languages)).toEqual([['fr'], ['ja']]);
+    },
+  );
+});

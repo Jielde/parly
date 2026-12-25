@@ -70,6 +70,7 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
   const transcriptionMode = useSettingsStore(s => s.transcriptionMode);
   const sttModel = useSettingsStore(s => s.sttModel);
   const people = useSettingsStore(s => s.people);
+  const guestSecondLanguage = useSettingsStore(s => s.guestSecondLanguage);
   const hfDiscovered = useSettingsStore(s => s.hfDiscovered);
   const setHfDiscovered = useSettingsStore(s => s.setHfDiscovered);
   const turns = useConversationStore(s => s.turns);
@@ -103,13 +104,14 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
           ? STREAMING_DELAY_FAST_MS
           : STREAMING_DELAY_ACCURATE_MS,
       people,
+      guestSecondLanguage,
     });
     if (!apiKey || keyStatus !== 'valid') return;
     const timer = setTimeout(() => {
       void getOrchestrator().prewarm().catch(() => {});
     }, PREWARM_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [apiKey, translationModel, transcriptionMode, sttModel, people, keyStatus]);
+  }, [apiKey, translationModel, transcriptionMode, sttModel, people, guestSecondLanguage, keyStatus]);
 
   // A key that was pasted but never verified gets checked silently in the
   // background: garbage flips to 'invalid' (banner + disabled discs) instead

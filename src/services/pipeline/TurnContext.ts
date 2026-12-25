@@ -5,6 +5,7 @@
 import { useConversationStore } from '../../store/conversationStore';
 import type { NoticeKey } from '../../store/conversationStore';
 import type { PersonId } from '../../app/types';
+import { secondGuestLanguage } from '../../app/guestLanguage';
 import { commonNamesFor } from '../../app/names';
 import { SpeechAgc } from '../audio/SpeechAgc';
 import { decodePcm16, encodePcm16 } from '../audio/pcm';
@@ -25,6 +26,10 @@ const HISTORY_TURNS_AS_CONTEXT = 3;
  *  keeps the app alive — long after the owner has forgotten the reason for
  *  the silence. */
 const NO_VOICE_REMIND_MS = 10 * 60_000;
+
+/** How long the language the guest last used says which one to answer in.
+ *  Past that it is likely somebody else standing there. */
+const REPLY_LANGUAGE_MEMORY_MS = 10 * 60_000;
 
 /** Min interval between store writes driven by translation deltas. Deltas can
  *  arrive faster than the UI can usefully paint; one write per ~80 ms keeps
@@ -96,6 +101,29 @@ export class TurnContext {
     this.voiceNoticeShownAt.clear();
   }
 
+  /** Every language the guest may speak, the one they chose first. */
+  guestLanguages(ownerLang: string, guestLang: string): readonly string[] {
+    const second = secondGuestLanguage(this.config?.guestSecondLanguage, ownerLang, guestLang);
+    return second === null ? [guestLang] : [guestLang, second];
+  }
+
+  /**
+   * The language to answer the guest in: the one they spoke last, or the one
+   * chosen for them until they have spoken. Read from the conversation itself,
+   * so clearing it forgets this too.
+   */
+  replyLanguage(ownerLang: string, guestLang: string): string {
+    const known = this.guestLanguages(ownerLang, guestLang);
+    if (known.length === 1) return guestLang;
+    const since = Date.now() - REPLY_LANGUAGE_MEMORY_MS;
+    const last = this.store
+      .getState()
+      .turns.filter((t) => t.speakerId === 'person_b' && t.stage === 'done' && t.sourceText !== '')
+      .at(-1);
+    if (last === undefined || last.startedAt < since) return guestLang;
+    return known.find((lang) => lang === last.sourceLang) ?? guestLang;
+  }
+
   /** Put routed notices on the halves they were routed to. */
   post(routed: readonly RoutedNotice[]): void {
     const store = this.store.getState();
@@ -160,10 +188,14 @@ export class TurnContext {
    * without it, the instruction to interpret rather than transcribe is an
    * invitation to invent. Read at send time, so it never includes the turn
    * being translated.
+   *
+   * `alsoSpoken`: the speaker's languages besides the one the turn is
+   * labelled with.
    */
-  translationContext(): {
+  translationContext(alsoSpoken: readonly string[] = []): {
     names?: readonly string[];
     history?: readonly { source: string; translation: string }[];
+    alsoSpoken?: readonly string[];
   } | undefined {
     const names = this.config?.people ?? [];
     const history = this.store
@@ -171,8 +203,8 @@ export class TurnContext {
       .turns.filter((t) => t.sourceText.length > 0 && t.translatedText.length > 0)
       .slice(-HISTORY_TURNS_AS_CONTEXT)
       .map((t) => ({ source: t.sourceText, translation: t.translatedText }));
-    if (names.length === 0 && history.length === 0) return undefined;
-    return { names, history };
+    if (names.length === 0 && history.length === 0 && alsoSpoken.length === 0) return undefined;
+    return { names, history, alsoSpoken };
   }
 
   /** Level one push-to-talk chunk. Same normalisation as hands-free, minus the

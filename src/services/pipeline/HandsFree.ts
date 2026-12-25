@@ -47,7 +47,7 @@ import type { SegmentClose } from '../stt/VoxtralRealtimeClient';
 import type { HfRoutingKind, HfState, OrchestratorConfig, VadLike } from './contracts';
 import { classifyError } from './errors';
 import { isOwnerOnly, routeHandsFreeStopped, routeNotice } from './notices';
-import { classifyPairText, foreignToPair } from './textLangId';
+import { classifyRoomText, foreignToPair, writtenInScriptOf, type RoomTextVote } from './textLangId';
 import { TranslationRun, type TranslationSink } from './TranslationRun';
 import {
   DELTA_WRITE_THROTTLE_MS,
@@ -144,17 +144,6 @@ const MAX_HF_RECONNECTS = 3;
  *  if the inferencer wedges and stops draining. */
 const MAX_VAD_BUFFER_SAMPLES = 16_000;
 
-/** The other language of the configured pair — the one a reply will be spoken
- *  in. Null when `lang` isn't in the pair at all, which means we don't know
- *  what comes next and should not guess. */
-function otherOfPair(lang: string, a: string | null, b: string | null): string | null {
-  if (!a || !b) return null;
-  const base = primarySubtag(lang);
-  if (base === primarySubtag(a)) return b;
-  if (base === primarySubtag(b)) return a;
-  return null;
-}
-
 export class HandsFree {
   // HF state
   private hfEnabled = false;
@@ -198,9 +187,21 @@ export class HandsFree {
     private readonly isPttIdle: () => boolean,
   ) {}
 
-  /** The configured pair, or nothing outside hands-free. */
-  private pair(): readonly string[] {
-    return this.hfPairA && this.hfPairB ? [this.hfPairA, this.hfPairB] : [];
+  /** Every language the room may speak, or nothing outside hands-free: the
+   *  configured pair, plus the guest's second language if there is one. */
+  private roomLanguages(): readonly string[] {
+    return this.hfPairA && this.hfPairB
+      ? [this.hfPairA, ...this.ctx.guestLanguages(this.hfPairA, this.hfPairB)]
+      : [];
+  }
+
+  /** Whose words these are, from the text alone — see classifyRoomText. */
+  private voteOnText(text: string, pairA: string, pairB: string): RoomTextVote | null {
+    return classifyRoomText(
+      text,
+      primarySubtag(pairA),
+      this.ctx.guestLanguages(pairA, pairB).map(primarySubtag),
+    );
   }
 
   /** Read-only HF state for UI debugging. */
@@ -287,11 +288,10 @@ export class HandsFree {
     this.endHfUtterance();
     resetAudioLevel();
 
-    // Warm BOTH voices now. Which one the first turn needs isn't known until
+    // Warm every voice now. Which one the first turn needs isn't known until
     // somebody speaks, and by then the engine's cold-start sits directly in
-    // front of the reply. Two warmups here cost nothing anyone is waiting on.
-    this.ctx.deps.tts.prewarm(pairA);
-    this.ctx.deps.tts.prewarm(pairB);
+    // front of the reply. These warmups cost nothing anyone is waiting on.
+    for (const lang of this.roomLanguages()) this.ctx.deps.tts.prewarm(lang);
     // Same idea for the network: open the TLS session to Mistral now rather
     // than paying the handshake inside the first turn's translation request.
     // The app-launch prewarm is minutes stale by the time hands-free starts.
@@ -312,7 +312,7 @@ export class HandsFree {
     // hands-free. It used to stay that way — "Just speak." over a phone
     // listening to nobody — so a failure here puts the mode back and says so.
     try {
-      await this.openHandsFree(cfg, vad, pairA, pairB);
+      await this.openHandsFree(cfg, vad);
     } catch (e) {
       log.error('[orch/hf] could not start', toError(e));
       this.hfStarting = false;
@@ -343,8 +343,6 @@ export class HandsFree {
   private async openHandsFree(
     cfg: OrchestratorConfig,
     vad: VadLike,
-    pairA: string,
-    pairB: string,
   ): Promise<void> {
     // 1. Init VAD (no-op on subsequent calls).
     //
@@ -366,8 +364,8 @@ export class HandsFree {
     // 3. Open persistent Voxtral session.
     try {
       await this.ctx.deps.voxtral.start(
-        // One socket hears both speakers, so it is told both languages.
-        this.ctx.sttOptions(cfg, [pairA, pairB], true),
+        // One socket hears both speakers, so it is told all their languages.
+        this.ctx.sttOptions(cfg, this.roomLanguages(), true),
         {
           onPartial: (text) => this.handleHfPartial(text),
           onFinal: () => { /* resolved via closeSegment — this is informational only */ },
@@ -600,7 +598,7 @@ export class HandsFree {
     // A new object, not a reset: whatever the last utterance still has in the
     // air now answers to something nothing points at, and is dropped.
     this.endHfUtterance();
-    this.hfUtterance = new Utterance((text) => this.ctx.repairTranscript(text, this.pair()));
+    this.hfUtterance = new Utterance((text) => this.ctx.repairTranscript(text, this.roomLanguages()));
     this.ctx.resetRepairs();
     this.setHfState('hf-capturing');
   }
@@ -634,7 +632,11 @@ export class HandsFree {
         sourceLang,
         targetLang,
         model: cfg.translationModel,
-        context: this.ctx.translationContext(),
+        context: this.ctx.translationContext(
+          sourceLang === this.hfPairA
+            ? []
+            : this.roomLanguages().filter((lang) => lang !== this.hfPairA && lang !== sourceLang),
+        ),
         onRequestOpen: () => run.noteOpen(Date.now()),
         onFirstToken: () => run.noteFirstToken(Date.now()),
         onDelta: (fullSoFar) => run.noteDelta(fullSoFar),
@@ -686,7 +688,7 @@ export class HandsFree {
     const a = primarySubtag(pairA);
     const b = primarySubtag(pairB);
     if (a === b) return { text: null, blocked: 'routing-unclear' };
-    const vote = classifyPairText(text, a, b);
+    const vote = this.voteOnText(text, pairA, pairB);
     if (!vote) return { text: null, blocked: 'routing-unclear' };
     if (
       vote.strength !== 'strong' &&
@@ -1002,8 +1004,11 @@ export class HandsFree {
       // device it left that primer in the native queue ahead of the next
       // reply and roughly tripled its queue-to-audio time. Warming between
       // turns costs more than it saves.
-      const nextVoice = otherOfPair(targetLang, pairA, pairB);
-      if (nextVoice) this.ctx.deps.tts.presetVoice(nextVoice);
+      if (pairA && pairB) {
+        const toGuest = primarySubtag(targetLang) !== primarySubtag(pairA);
+        const nextVoice = toGuest ? pairA : this.ctx.replyLanguage(pairA, pairB);
+        this.ctx.deps.tts.presetVoice(nextVoice);
+      }
       await new Promise<void>((r) => setTimeout(r, HF_COOLDOWN_MS));
       if (this.hfEnabled && !this.hfPaused) {
         // Scrub whatever leaked past the capture gate (chunks in flight when
@@ -1049,6 +1054,8 @@ export class HandsFree {
     if (!pairA || !pairB) return null;
 
     const store = this.ctx.store.getState();
+    const guestLangs = this.ctx.guestLanguages(pairA, pairB);
+    const replyLang = this.ctx.replyLanguage(pairA, pairB);
 
     // Compare BCP-47 primary subtags so "es-MX" matches "es" symmetrically
     // and a regional pair like (es, es-MX) doesn't always route to A.
@@ -1056,7 +1063,10 @@ export class HandsFree {
     const b = primarySubtag(pairB);
 
     if (a !== b) {
-      if (foreignToPair(text, a, b)) {
+      if (
+        foreignToPair(text, a, b) &&
+        !guestLangs.some((lang) => writtenInScriptOf(text, primarySubtag(lang)))
+      ) {
         // Written in an alphabet neither speaker uses: whatever was heard, it
         // was not a sentence from this conversation. Asked first, because no
         // tag outranks the words themselves. Latin text is never foreign in
@@ -1081,7 +1091,9 @@ export class HandsFree {
       // whose languages are known — Catalan heard in Spanish is the standing
       // example — and counts as no tag at all, not as a third verdict.
       const dl = detectedLang ? primarySubtag(detectedLang) : null;
-      const audioVote: 'a' | 'b' | null = dl === a ? 'a' : dl === b ? 'b' : null;
+      const taggedGuestLang = guestLangs.find((lang) => primarySubtag(lang) === dl);
+      const audioVote: 'a' | 'b' | null =
+        dl === a ? 'a' : taggedGuestLang !== undefined ? 'b' : null;
 
       // The transcript is stronger routing evidence than the audio tag: it is
       // the very text about to be translated, so ITS language decides which
@@ -1091,7 +1103,7 @@ export class HandsFree {
       // parrot the speaker. Strong text evidence overrides a contradicting
       // tag; weak evidence only fills in when the tag abstained — and both
       // beat blind speaker alternation.
-      const textVote = classifyPairText(text, a, b);
+      const textVote = this.voteOnText(text, pairA, pairB);
       const textSide =
         textVote && (textVote.strength === 'strong' || audioVote === null)
           ? textVote.side
@@ -1109,9 +1121,16 @@ export class HandsFree {
             `[orch/hf] transcript overrides audio tag lang=${detectedLang} → ${side === 'a' ? a : b} chars=${text.length}`,
           );
         }
-        return side === 'a'
-          ? { speakerId: 'person_a', sourceLang: pairA, targetLang: pairB, kind }
-          : { speakerId: 'person_b', sourceLang: pairB, targetLang: pairA, kind };
+        if (side === 'a') {
+          return { speakerId: 'person_a', sourceLang: pairA, targetLang: replyLang, kind };
+        }
+        // Which of the guest's languages: what the text says, then the tag,
+        // then the one they were already speaking.
+        const spoken =
+          textSide === 'b' && textVote !== null && textVote.guestIndex !== null
+            ? guestLangs[textVote.guestIndex]
+            : taggedGuestLang;
+        return { speakerId: 'person_b', sourceLang: spoken ?? replyLang, targetLang: pairA, kind };
       }
     }
 
@@ -1121,9 +1140,9 @@ export class HandsFree {
     // (see confirmDirection).
     const lastDone = [...store.turns].reverse().find(t => t.stage === 'done');
     if (lastDone?.speakerId === 'person_a') {
-      return { speakerId: 'person_b', sourceLang: pairB, targetLang: pairA, kind: 'fallback' };
+      return { speakerId: 'person_b', sourceLang: replyLang, targetLang: pairA, kind: 'fallback' };
     }
-    return { speakerId: 'person_a', sourceLang: pairA, targetLang: pairB, kind: 'fallback' };
+    return { speakerId: 'person_a', sourceLang: pairA, targetLang: replyLang, kind: 'fallback' };
   }
 
   /**
@@ -1451,7 +1470,7 @@ export class HandsFree {
       const a = primarySubtag(this.hfPairA);
       const b = primarySubtag(this.hfPairB);
       if (a !== b) {
-        const vote = classifyPairText(text, a, b);
+        const vote = this.voteOnText(text, this.hfPairA, this.hfPairB);
         if (vote) u.side = vote.side === 'a' ? 'person_a' : 'person_b';
       }
     }
@@ -1521,11 +1540,9 @@ export class HandsFree {
         this.hfReconnectPending = true;
         return;
       }
-      const pair = this.pair();
-
       try {
         await this.ctx.deps.voxtral.start(
-          this.ctx.sttOptions(cfg, pair, true),
+          this.ctx.sttOptions(cfg, this.roomLanguages(), true),
           {
             onPartial: (text) => this.handleHfPartial(text),
             onFinal: () => {},

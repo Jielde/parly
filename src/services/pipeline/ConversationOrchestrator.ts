@@ -22,7 +22,7 @@ import { probeNetworkNow } from '../network/monitor';
 import type { BeginTurnArgs, HfState, OrchestratorConfig, OrchestratorDeps, OrchestratorState } from './contracts';
 import { classifyError } from './errors';
 import { HandsFree } from './HandsFree';
-import { writtenInScriptOf } from './textLangId';
+import { whichLanguage, writtenInScriptOf } from './textLangId';
 import {
   DELTA_WRITE_THROTTLE_MS,
   TurnContext,
@@ -76,7 +76,35 @@ export class ConversationOrchestrator {
 
   /** The languages of the turn in progress. */
   private turnLangs(): readonly string[] {
-    return this.currentArgs ? [this.currentArgs.sourceLang, this.currentArgs.targetLang] : [];
+    return this.currentArgs
+      ? [...new Set([...this.spokenLanguages(this.currentArgs), this.currentArgs.targetLang])]
+      : [];
+  }
+
+  /**
+   * The languages the person holding the disc may be speaking. One, as chosen,
+   * unless the guest has a second language. Then the guest may use either, and
+   * the owner any of them: the disc already says whose turn it is, so mixing
+   * them cannot send the translation the wrong way.
+   */
+  private spokenLanguages({ speakerId, sourceLang, targetLang }: BeginTurnArgs): readonly string[] {
+    if (speakerId === 'person_b') return this.ctx.guestLanguages(targetLang, sourceLang);
+    const guest = this.ctx.guestLanguages(sourceLang, targetLang);
+    return guest.length === 1 ? [sourceLang] : [sourceLang, ...guest];
+  }
+
+  /** The turn with its languages settled by what was said: a guest with two
+   *  languages is labelled with the one they used. */
+  private withSpokenLanguage(args: BeginTurnArgs, text: string): BeginTurnArgs {
+    if (args.speakerId !== 'person_b') return args;
+    const langs = this.spokenLanguages(args);
+    if (langs.length === 1) return args;
+    const spoken = whichLanguage(text, langs.map(primarySubtag));
+    const known = spoken === null ? undefined : langs[spoken];
+    return {
+      ...args,
+      sourceLang: known ?? this.ctx.replyLanguage(args.targetLang, args.sourceLang),
+    };
   }
 
   /**
@@ -95,7 +123,7 @@ export class ConversationOrchestrator {
 
   /** Begin a PTT turn. Returns a Promise that resolves when the FULL turn
    *  (STT + translation + TTS) completes. Idempotent if already in a turn. */
-  async beginTurn(args: BeginTurnArgs): Promise<void> {
+  async beginTurn(requested: BeginTurnArgs): Promise<void> {
     if (this.handsFree.isHandsFreeActive()) {
       log.warn('[orch] beginTurn ignored — hands-free mode active');
       return;
@@ -109,6 +137,14 @@ export class ConversationOrchestrator {
       throw new Error('Orchestrator not configured (missing API key)');
     }
     const cfg = this.ctx.config;
+    const spokenLangs = this.spokenLanguages(requested);
+    const args: BeginTurnArgs =
+      requested.speakerId === 'person_a'
+        ? {
+            ...requested,
+            targetLang: this.ctx.replyLanguage(requested.sourceLang, requested.targetLang),
+          }
+        : requested;
     const store = this.ctx.store.getState();
     // A fresh press is the reader acting on the last notice — clear it.
     store.setNotice(args.speakerId, null);
@@ -173,8 +209,8 @@ export class ConversationOrchestrator {
 
     try {
       await this.ctx.deps.voxtral.start(
-        // The disc that was pressed says which language this turn is in.
-        this.ctx.sttOptions(cfg, [args.sourceLang], false),
+        // The disc that was pressed says which languages this turn can be in.
+        this.ctx.sttOptions(cfg, spokenLangs, false),
         {
           onPartial: (text) => this.handlePartial(id, text),
           onFinal: (text) => this.handleFinal(id, text),
@@ -302,12 +338,13 @@ export class ConversationOrchestrator {
   }
 
   private async dispatchTranslation(turnId: string, finalText: string): Promise<void> {
-    const args = this.currentArgs;
+    const begun = this.currentArgs;
     const cfg = this.ctx.config;
-    if (!args || !cfg) return;
+    if (!begun || !cfg) return;
 
     const store = this.ctx.store.getState();
     const trimmed = finalText.trim();
+    const args = this.withSpokenLanguage(begun, trimmed);
     if (trimmed.length === 0) {
       // "Did it hear me?" must never be left open: an empty transcript gets
       // a quiet speaker-side notice instead of vanishing without a trace.
@@ -328,7 +365,7 @@ export class ConversationOrchestrator {
     // "I didn't catch that" is both true and immediately actionable, which is
     // the whole reason this lands on the same path as an empty transcript
     // rather than inventing a failure of its own.
-    if (!writtenInScriptOf(trimmed, primarySubtag(args.sourceLang))) {
+    if (!this.spokenLanguages(begun).some((lang) => writtenInScriptOf(trimmed, primarySubtag(lang)))) {
       log.warn(
         `[orch] transcript is not written in ${args.sourceLang} — dropping it ` +
         `rather than translating it (chars=${trimmed.length})`,
@@ -339,7 +376,11 @@ export class ConversationOrchestrator {
       return;
     }
 
-    store.updateTurn(turnId, { sourceText: trimmed, stage: 'translating' });
+    store.updateTurn(turnId, {
+      sourceText: trimmed,
+      sourceLang: args.sourceLang,
+      stage: 'translating',
+    });
     this.state = 'translating';
 
     const abort = new AbortController();
@@ -356,7 +397,11 @@ export class ConversationOrchestrator {
       sourceLang: args.sourceLang,
       targetLang: args.targetLang,
       model: cfg.translationModel,
-      context: this.ctx.translationContext(),
+      context: this.ctx.translationContext(
+        args.speakerId === 'person_b'
+          ? this.spokenLanguages(begun).filter((lang) => lang !== args.sourceLang)
+          : [],
+      ),
       onFirstToken: () => {
         this.ctx.deps.tts.prewarm(args.targetLang);
       },

@@ -43,6 +43,7 @@ import type { RootStackParamList } from '../navigation/types';
 import {
   Button,
   DuskBackdrop,
+  LanguagePickerSheet,
   Surface,
   Text,
   color,
@@ -52,6 +53,7 @@ import {
 import { AccountPanel } from './settings/AccountPanel';
 import { AppLanguageChips, AppLanguageTrigger } from './settings/AppLanguageSelector';
 import { ChoiceRows } from './settings/ChoiceRows';
+import { SecondLanguage } from './settings/SecondLanguage';
 import { ConfirmAction } from './settings/ConfirmAction';
 import { EarphoneTranslation } from './settings/EarphoneTranslation';
 import { OnboardingSteps } from './settings/OnboardingSteps';
@@ -118,6 +120,12 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
   const sttModel = useSettingsStore(s => s.sttModel);
   const setSttModel = useSettingsStore(s => s.setSttModel);
   const people = useSettingsStore(s => s.people);
+  const ownerLanguage = useSettingsStore(s => s.personA.language);
+  const guestLanguage = useSettingsStore(s => s.personB.language);
+  const secondLanguage = useSettingsStore(s => s.guestSecondLanguage);
+  const setSecondLanguage = useSettingsStore(s => s.setGuestSecondLanguage);
+  const [choosingSecondLanguage, setChoosingSecondLanguage] = useState(false);
+  const closeSecondLanguage = useCallback(() => setChoosingSecondLanguage(false), []);
   const clearConversation = useConversationStore(s => s.clear);
 
   // Decided once, when the screen opens. Deciding it on "is there a key right
@@ -607,6 +615,10 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
                 )}
               </Section>
 
+              <Section label={ui.settings.secondLanguage.section} glyph="languages">
+                <SecondLanguage onChoose={() => setChoosingSecondLanguage(true)} />
+              </Section>
+
               {/* Only where the phone can actually route speech: a switch
                   that does nothing is worse than no switch. */}
               {routedSpeechNative !== null && (
@@ -740,6 +752,19 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
             PARLY
           </Text>
       </ScrollView>
+      {!onboarding && (
+        <LanguagePickerSheet
+          visible={choosingSecondLanguage}
+          excludeCode={guestLanguage}
+          alsoExcludeCode={ownerLanguage}
+          selectedCode={secondLanguage}
+          onSelect={code => {
+            setSecondLanguage(code);
+            closeSecondLanguage();
+          }}
+          onClose={closeSecondLanguage}
+        />
+      )}
     </View>
   );
 }

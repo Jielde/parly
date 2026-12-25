@@ -69,6 +69,8 @@ interface LanguagePickerSheetProps {
   /** Which edge the picker docks to. Defaults to 'bottom'. */
   readonly side?: 'top' | 'bottom';
   readonly excludeCode?: string;     // hide language already used by the other slot
+  /** A second language to leave out, where two are already taken. */
+  readonly alsoExcludeCode?: string;
   /** The language this slot holds now: marked in the list and pinned first. */
   readonly selectedCode?: string;
   /** More languages to pin on top, most wanted first (the current pair, say).
@@ -101,6 +103,7 @@ export function LanguagePickerSheet({
   visible,
   side = 'bottom',
   excludeCode,
+  alsoExcludeCode,
   selectedCode,
   suggestedCodes,
   uiLanguage,
@@ -197,14 +200,14 @@ export function LanguagePickerSheet({
   const list = useMemo(
     () =>
       buildPickerList({
-        languages: LANGUAGES,
+        languages: LANGUAGES.filter(l => l.code !== alsoExcludeCode),
         nameOf: code => languageNameIn(strings, code),
         excludeCode: source.excludeCode,
         suggestedCodes: source.suggestedCodes,
         filter,
         locale: sheetLanguage,
       }),
-    [strings, source, filter, sheetLanguage],
+    [strings, source, alsoExcludeCode, filter, sheetLanguage],
   );
 
   const renderRow = (row: PickerRow, group: string) => (

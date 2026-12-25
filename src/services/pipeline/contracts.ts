@@ -70,6 +70,7 @@ export interface TranslatorLike {
     context?: {
       names?: readonly string[];
       history?: readonly { source: string; translation: string }[];
+      alsoSpoken?: readonly string[];
     };
     onFirstToken?: () => void;
     /** Response headers arrived — the request is answered, the model is
@@ -161,6 +162,9 @@ export interface OrchestratorConfig {
   /** The people in this conversation — repaired towards in the transcript,
    *  given to the translator as a glossary, and to the transcriber as bias. */
   readonly people?: readonly string[];
+  /** A second language the guest (person_b) may switch to at any moment.
+   *  Omitted or empty means the guest speaks one. */
+  readonly guestSecondLanguage?: string;
 }
 
 export interface OrchestratorDeps {

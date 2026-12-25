@@ -356,6 +356,26 @@ describe('MistralTranslator.translateStream', () => {
     expect(system).toContain('Translate ONLY the user message');
   });
 
+  it.each([
+    [['ja'], true],
+    [[], false],
+  ])('names every language the speaker may mix (%j)', async (alsoSpoken, mixes) => {
+    const fetcher = mockFetcherOk([sseDone]);
+    await new MistralTranslator(fetcher).translateStream({
+      apiKey: 'sk-key',
+      sourceText: 'Konnichiwa, do you have a reservation?',
+      sourceLang: 'en',
+      targetLang: 'fr',
+      context: { alsoSpoken },
+      onSentence: () => {},
+      onDone: () => {},
+      onError: () => {},
+    });
+    const system = sentSystemPrompt(fetcher);
+    expect(system.includes('English or Japanese, or a mix of them')).toBe(mixes);
+    expect(system.includes('The English label comes from audio detection')).toBe(!mixes);
+  });
+
   it('says nothing about names or history when there are none', async () => {
     const fetcher = mockFetcherOk([sseDone]);
     const t = new MistralTranslator(fetcher);

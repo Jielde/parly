@@ -535,3 +535,62 @@ export function classifyPairText(
   if (best >= WEAK_MIN && margin >= WEAK_MARGIN) return { side, strength: 'weak' };
   return null;
 }
+
+/** Who a transcript belongs to in a room where the guest may use more than one
+ *  language, and which of the guest's languages it is in. */
+export interface RoomTextVote extends PairTextVote {
+  /** For side 'b', the index in `guestLangs`; null when it is one of them but
+   *  the text does not say which. Always null for side 'a'. */
+  readonly guestIndex: number | null;
+}
+
+/**
+ * `classifyPairText` for an owner with one language and a guest with several.
+ * With a single guest language it gives exactly that function's answer.
+ *
+ * Evidence for ANY guest language decides, because the comparisons against the
+ * others say nothing: English against a French/Japanese pair scores "strongly
+ * French", when all it shows is that the text is not Japanese.
+ */
+export function classifyRoomText(
+  text: string,
+  ownerLang: string,
+  guestLangs: readonly string[],
+): RoomTextVote | null {
+  const votes = guestLangs.map((guest) => classifyPairText(text, ownerLang, guest));
+  const forGuest = votes.flatMap((vote, index) => (vote?.side === 'b' ? [{ vote, index }] : []));
+  const [first, ...others] = forGuest;
+  if (first !== undefined) {
+    const strength = forGuest.some(({ vote }) => vote.strength === 'strong') ? 'strong' : 'weak';
+    if (others.length === 0) return { side: 'b', strength, guestIndex: first.index };
+    return { side: 'b', strength, guestIndex: whichLanguage(text, guestLangs) };
+  }
+  if (votes.length > 0 && votes.every((vote) => vote !== null)) {
+    const strength = votes.every((vote) => vote.strength === 'strong') ? 'strong' : 'weak';
+    return { side: 'a', strength, guestIndex: null };
+  }
+  if (guestLangs.length < 2) return null;
+
+  // The owner mixing languages: "Hello, je m'appelle Raphaël, ありがとう".
+  // Neither comparison is clear alone, but only the owner speaks the owner's
+  // language here, so its function words outnumbering the rest is a lead.
+  const ownerScore = lexScoreOf(text, ownerLang);
+  const guestScore = Math.max(...guestLangs.map((guest) => lexScoreOf(text, guest)));
+  return ownerScore >= WEAK_MIN && ownerScore > guestScore
+    ? { side: 'a', strength: 'weak', guestIndex: null }
+    : null;
+}
+
+/** Which of one speaker's languages a transcript is in, as an index into
+ *  `langs`, or null when the text does not say. */
+export function whichLanguage(text: string, langs: readonly string[]): number | null {
+  const winner = langs.findIndex((lang, i) =>
+    langs.every((other, j) => i === j || classifyPairText(text, lang, other)?.side === 'a'),
+  );
+  return winner === -1 ? null : winner;
+}
+
+function lexScoreOf(text: string, lang: string): number {
+  const lower = text.normalize('NFC').toLowerCase().replace(/’/g, "'");
+  return lexScore(lower, lower.match(/[\p{L}\p{M}']+/gu) ?? [], lang);
+}

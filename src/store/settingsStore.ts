@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist, type PersistStorage } from 'zustand/middleware';
 import * as RNFS from '@dr.pogodin/react-native-fs';
 import { isJsonObject, isString, parseJson, type JsonValue } from '../app/json';
+import { LANGUAGES } from '../app/languages';
 import { DEFAULT_PEOPLE, isLegacySeededPeople } from '../app/names';
 import { asAppLanguage, type AppLanguage } from '../i18n/ui/registry';
 import {
@@ -105,6 +106,9 @@ interface SettingsState {
    *  out of the phone's loudspeaker. Off until the owner asks for it, and
    *  without an earphone it changes nothing (see RoutedTTSService). */
   readonly earphoneTranslation: boolean;
+  /** A second language the other person may switch to mid-conversation, or ''
+   *  for none. See src/app/guestLanguage.ts for when it counts. */
+  readonly guestSecondLanguage: string;
 }
 
 interface SettingsActions {
@@ -123,6 +127,7 @@ interface SettingsActions {
   setHfDiscovered: (v: boolean) => void;
   setAppLanguage: (language: AppLanguage) => void;
   setEarphoneTranslation: (v: boolean) => void;
+  setGuestSecondLanguage: (language: string) => void;
 }
 
 const initialState: SettingsState = {
@@ -138,6 +143,7 @@ const initialState: SettingsState = {
   hfDiscovered: false,
   appLanguage: 'system',
   earphoneTranslation: false,
+  guestSecondLanguage: '',
 };
 
 /** What reaches disk: everything except the key itself, which lives in the
@@ -154,8 +160,9 @@ export type PersistedSettings = Omit<SettingsState, 'mistralApiKey'>;
  *   2 — adds `appLanguage`; the name list no longer ships pre-filled, and a
  *       stored list that is still exactly the old default is emptied.
  *   3 — adds `earphoneTranslation`, off for every existing install.
+ *   4 — adds `guestSecondLanguage`, none for every existing install.
  */
-export const SETTINGS_VERSION = 3;
+export const SETTINGS_VERSION = 4;
 
 function decodePerson(raw: JsonValue | undefined, fallback: PersonConfig): PersonConfig {
   if (!isJsonObject(raw)) return fallback;
@@ -198,6 +205,7 @@ export function decodePersistedSettings(raw: JsonValue | undefined): PersistedSe
     hfDiscovered,
     appLanguage,
     earphoneTranslation,
+    guestSecondLanguage,
   } = stored;
   return {
     personA: decodePerson(stored.personA, initialState.personA),
@@ -222,6 +230,8 @@ export function decodePersistedSettings(raw: JsonValue | undefined): PersistedSe
       (isString(appLanguage) ? asAppLanguage(appLanguage) : undefined) ?? initialState.appLanguage,
     // Opt-in: only a stored `true` turns it on.
     earphoneTranslation: earphoneTranslation === true,
+    guestSecondLanguage:
+      LANGUAGES.find(l => l.code === guestSecondLanguage)?.code ?? initialState.guestSecondLanguage,
   };
 }
 
@@ -318,6 +328,8 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
       setAppLanguage: appLanguage => set({ appLanguage }),
 
       setEarphoneTranslation: earphoneTranslation => set({ earphoneTranslation }),
+
+      setGuestSecondLanguage: guestSecondLanguage => set({ guestSecondLanguage }),
     }),
     {
       name: 'parly-settings',
@@ -335,6 +347,7 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         hfDiscovered: state.hfDiscovered,
         appLanguage: state.appLanguage,
         earphoneTranslation: state.earphoneTranslation,
+        guestSecondLanguage: state.guestSecondLanguage,
       }),
     },
   ),

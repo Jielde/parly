@@ -52,6 +52,14 @@ export const es: UiStrings = {
     namesLabel: 'Nombres de las personas de la conversación',
     namesHint:
       'Opcional. Escribe los nombres de quienes hablan, tal como quieres verlos, separados por comas. Los nombres son lo que peor entiende el reconocimiento de voz, y esta lista es lo que usa para corregirlos.',
+    secondLanguage: {
+      section: 'Idiomas',
+      label: 'La otra persona también habla',
+      none: 'Ningún otro idioma',
+      hint:
+        'Para alguien que cambia de un idioma a otro, como un recepcionista que habla inglés y japonés. Los dos se traducen a tu idioma, y lo que dices tú se traduce al último que haya usado. Si quieres hablar tú uno de sus idiomas, mantén pulsado tu botón: en manos libres, Parly te tomaría por la otra persona.',
+      remove: 'Quitar este idioma',
+    },
     earphone: {
       section: 'Auricular',
       label: 'Traducción en el auricular',
