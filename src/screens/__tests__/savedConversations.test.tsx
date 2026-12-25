@@ -10,6 +10,10 @@ import { globals } from '../../testing/globals';
 import { SavedConversationScreen } from '../SavedConversationScreen';
 import { SavedConversationsScreen } from '../SavedConversationsScreen';
 
+// The first render loads most of React Native, which took a busy CI runner
+// more than Jest's 5 s.
+jest.setTimeout(30_000);
+
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
 const turns: SavedTurn[] = [1, 2, 3, 4].map((n) => ({
