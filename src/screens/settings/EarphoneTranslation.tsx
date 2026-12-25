@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 import { useUi, useUiLanguage } from '../../i18n/ui';
 import { log } from '../../services/log/logStore';
 import type { AudioOutputs, RoutedSpeechNative } from '../../services/tts/routedSpeechNative';
 import { useSettingsStore } from '../../store/settingsStore';
-import { Button, Text, color, haptics, space } from '../../ui';
+import { Button, Text, color, space } from '../../ui';
 import { earphoneStatusFor } from './earphoneStatus';
 import { playSpeakerTest } from './speakerTest';
+import { SwitchRow } from './SwitchRow';
 
 interface Props {
   /** The phone's audio outputs. The screen leaves this whole block out where
@@ -96,23 +97,12 @@ export function EarphoneTranslation({ native }: Props): React.JSX.Element {
 
   return (
     <View>
-      <Pressable
-        onPress={() => {
-          haptics.tick();
-          setEnabled(!enabled);
-        }}
-        accessibilityRole="switch"
-        accessibilityLabel={ui.settings.earphone.label}
-        accessibilityHint={ui.settings.earphone.hint}
-        accessibilityState={{ checked: enabled }}
-        style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}>
-        <Text variant="body" tone="fg" style={styles.label}>
-          {ui.settings.earphone.label}
-        </Text>
-        <View style={[styles.track, enabled && styles.trackOn]}>
-          <View style={[styles.thumb, enabled && styles.thumbOn]} />
-        </View>
-      </Pressable>
+      <SwitchRow
+        label={ui.settings.earphone.label}
+        hint={ui.settings.earphone.hint}
+        on={enabled}
+        onChange={setEnabled}
+      />
       {status !== null && (
         <View style={styles.status} accessibilityLiveRegion="polite">
           <View style={[styles.dot, { backgroundColor: color[status.tone] }]} />
@@ -129,44 +119,7 @@ export function EarphoneTranslation({ native }: Props): React.JSX.Element {
   );
 }
 
-const TRACK_WIDTH = 44;
-const THUMB = 20;
-const TRACK_PADDING = 2;
-
 const styles = StyleSheet.create({
-  // The page's flat row, as SettingRow draws it: the track and the thumb
-  // alone say on or off, so the label never looks switched off itself.
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 56,
-    paddingVertical: space.sm,
-  },
-  rowPressed: {
-    opacity: 0.6,
-  },
-  // Lets a long label wrap beside the switch instead of pushing it out.
-  label: { flex: 1, marginRight: space.sm },
-  track: {
-    width: TRACK_WIDTH,
-    height: THUMB + TRACK_PADDING * 2,
-    borderRadius: (THUMB + TRACK_PADDING * 2) / 2,
-    padding: TRACK_PADDING,
-    backgroundColor: color.surface3,
-  },
-  trackOn: {
-    backgroundColor: color.ok,
-  },
-  thumb: {
-    width: THUMB,
-    height: THUMB,
-    borderRadius: THUMB / 2,
-    backgroundColor: color.fgMuted,
-  },
-  thumbOn: {
-    backgroundColor: color.fgInk,
-    marginLeft: TRACK_WIDTH - THUMB - TRACK_PADDING * 2,
-  },
   hint: { marginTop: space.sm, lineHeight: 19 },
   status: {
     flexDirection: 'row',

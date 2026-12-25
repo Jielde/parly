@@ -55,6 +55,7 @@ describe('decodePersistedSettings', () => {
       appLanguage: 'system',
       earphoneTranslation: false,
       guestSecondLanguage: '',
+      keepConversations: true,
     });
   });
 
@@ -64,6 +65,14 @@ describe('decodePersistedSettings', () => {
     expect(stored('en')).toBe('en');
     expect(stored('xx')).toBe('');
     expect(stored(true)).toBe('');
+  });
+
+  it('stops keeping conversations only on a stored refusal', () => {
+    const stored = (keepConversations: boolean | string) =>
+      decodePersistedSettings({ ...V0_FILE.state, keepConversations }).keepConversations;
+    expect(stored(false)).toBe(false);
+    expect(stored(true)).toBe(true);
+    expect(stored('no')).toBe(true);
   });
 
   it('keeps a choice of the legacy model', () => {
@@ -182,6 +191,7 @@ describe('settings on disk', () => {
       appLanguage: 'system',
       earphoneTranslation: false,
       guestSecondLanguage: '',
+      keepConversations: true,
     });
   });
 

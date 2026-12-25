@@ -15,6 +15,8 @@ What the fork changes:
 - **A sturdier translator stream** — in-stream errors, stalls and deadlines, empty completions, CJK-aware sentence chunking, and prompts tuned for Japanese, Chinese and Korean targets.
 - **The conversation as a thread** — your own sentences on the right in a thin outline, the other person's translations on the left, live dictation written straight into the thread, smaller discs in hands-free, and the language and connection status pinned to each reader's bottom corners.
 - **A guest who switches languages** — set a second language for the other person (a receptionist using English and Japanese, say): both are translated for you, and you are answered for in the one they used last.
+- **Conversations you can come back to** — finished turns are saved as text on the phone (Settings → History; on by default, with a switch and a delete), can be replayed and shared, and summed up on request in the owner's language.
+- **Hands-free in a noisy room** — once the voice detector has proven itself on a phone, loudness no longer counts as speech, so the end of a sentence is noticed over a restaurant (simulated with real recordings; see docs/ARCHITECTURE.md).
 - **Clearer failures** — problems only the phone's owner can fix (key, credit, microphone, missing voice) are shown on the owner's half, notices clear themselves, and hands-free never stops silently. A key without API access is recognised and explained.
 - **An interface language** — setup, settings and the language picker ship in English, French, Japanese, Spanish and German (see `src/i18n/ui`; adding a language is one file and one line). Settings were reorganised for non-technical owners.
 - **Small things** — the screen stays on while the app is open, a visible stop on the discs while a translation is spoken, a TalkBack-operable disc, and a text-to-speech voice picker that prefers the exact locale.
@@ -160,7 +162,7 @@ Two rules are off, `no-runtime-typeof` and `no-known-value-widening`, with the r
 
 ## Privacy
 
-Parly has no backend. Microphone audio streams directly from your device to Mistral's servers for transcription, and the transcribed text goes to Mistral's chat API for translation — all under **your** API key, governed by [Mistral's terms and privacy policy](https://mistral.ai/terms/). Conversation history lives only in memory on the device and disappears when the session ends; what the microphone hears is never written to storage. The diagnostics log is kept on the device, and records timings, languages and lengths, not what was said. Your API key is kept in the platform secure store and leaves the device only to authenticate against Mistral's API.
+Parly has no backend. Microphone audio streams directly from your device to Mistral's servers for transcription, and the transcribed text goes to Mistral's chat API for translation — all under **your** API key, governed by [Mistral's terms and privacy policy](https://mistral.ai/terms/). Finished turns are saved as text in the app's private storage, on the device only (Android backup is off), until you delete them; Settings → History turns this off. Asking for a summary sends that conversation's text to Mistral once more. What the microphone hears is never written to storage. The diagnostics log is kept on the device, and records timings, languages and lengths, not what was said. Your API key is kept in the platform secure store and leaves the device only to authenticate against Mistral's API.
 
 ## License
 

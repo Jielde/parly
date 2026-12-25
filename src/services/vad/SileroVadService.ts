@@ -14,7 +14,7 @@
 // decided by RMS alone and never started on a quiet microphone. Checked
 // against real speech with onnxruntime: without the context maxProb 0.01,
 // with it 1.00, at full level and at a tenth of it. The energy path remains
-// as the fallback for a model that failed to load.
+// as the fallback for a model that failed to load or stays mute.
 //
 // Endpointing is two-stage. `onSpeechPause` fires early (pauseHintMs) and
 // `onSpeechEnd` late (silenceHangoverMs). Silence alone is weak evidence that
@@ -52,6 +52,9 @@ const MODEL_INPUT_SAMPLES = CONTEXT_SAMPLES + VAD_FRAME_SAMPLES;
 /** How far below the entry bar a probability may fall mid-utterance and still
  *  count as speech — Silero's own hysteresis (0.5 to start, 0.35 to continue). */
 const PROB_SUSTAIN_MARGIN = 0.15;
+/** Speech frames after which the model is known to work on this phone (~100 ms
+ *  of voice). Where it does not, it never clears the bar even once. */
+const MODEL_PROOF_FRAMES = 3;
 
 export interface VadConfig {
   /** Probability threshold above which a frame is considered speech (0-1). */
@@ -72,9 +75,15 @@ export interface VadConfig {
   /**
    * RMS energy at which a SILENT room is considered to have started speaking
    * (0-1). A frame is speech if EITHER the model prob exceeds
-   * speechProbThreshold OR the RMS exceeds this value. Nominally a fallback for
-   * when the ONNX model returns near-zero for real speech; on the hardware this
-   * runs on that is not the exception, it is every turn.
+   * speechProbThreshold OR the RMS exceeds this value — but only until the
+   * model has recognised a voice once on this phone (MODEL_PROOF_FRAMES). From
+   * then on the model decides alone.
+   *
+   * Loudness cannot tell a voice from a busy room. Replayed on real restaurant
+   * and cafeteria noise with the talker 10 dB above it (-20 dBFS), this bar
+   * noticed the end of 0 sentences in 24 within a second; the model alone, 24.
+   * It stays for the model that failed to load, or that returns near-zero for
+   * everything, which is what a missing input context used to cause.
    *
    * Default 0.05. Deliberately high: this is the bar for deciding somebody
    * started talking, and a room with a television in it clears anything lower.
@@ -176,6 +185,9 @@ export class SileroVadService {
   private inferenceRunning = false;
   private inferenceQueue: Int16Array[] = [];
   private initialized = false;
+  /** Frames the model itself has called speech. Kept across sessions: it is a
+   *  fact about the phone, not about the conversation. */
+  private modelSpeechFrames = 0;
   private frameCount = 0;
   private maxProbWindow = 0;
   private maxAmpWindow = 0;
@@ -413,7 +425,13 @@ export class SileroVadService {
     // talking: starting a turn is a claim about a silent room, continuing one
     // is a claim about a sentence already in progress. See energySustainThreshold.
     const energyBar = this.speaking ? this.energySustainThreshold : this.energyThreshold;
-    const isEnergySpeech = this.energyThreshold > 0 && frameRms >= energyBar;
+    if (prob >= this.threshold && ++this.modelSpeechFrames === MODEL_PROOF_FRAMES) {
+      log.info('[vad] the model hears voices here — loudness no longer counts');
+    }
+    const isEnergySpeech =
+      this.modelSpeechFrames < MODEL_PROOF_FRAMES &&
+      this.energyThreshold > 0 &&
+      frameRms >= energyBar;
     const isSpeech = isModelSpeech || isEnergySpeech;
 
     if (isSpeech) {

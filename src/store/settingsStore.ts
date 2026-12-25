@@ -109,6 +109,9 @@ interface SettingsState {
   /** A second language the other person may switch to mid-conversation, or ''
    *  for none. See src/app/guestLanguage.ts for when it counts. */
   readonly guestSecondLanguage: string;
+  /** Whether finished conversations are kept on the phone (historyStore).
+   *  Turning it off keeps those already saved. */
+  readonly keepConversations: boolean;
 }
 
 interface SettingsActions {
@@ -128,6 +131,7 @@ interface SettingsActions {
   setAppLanguage: (language: AppLanguage) => void;
   setEarphoneTranslation: (v: boolean) => void;
   setGuestSecondLanguage: (language: string) => void;
+  setKeepConversations: (v: boolean) => void;
 }
 
 const initialState: SettingsState = {
@@ -144,6 +148,7 @@ const initialState: SettingsState = {
   appLanguage: 'system',
   earphoneTranslation: false,
   guestSecondLanguage: '',
+  keepConversations: true,
 };
 
 /** What reaches disk: everything except the key itself, which lives in the
@@ -161,8 +166,9 @@ export type PersistedSettings = Omit<SettingsState, 'mistralApiKey'>;
  *       stored list that is still exactly the old default is emptied.
  *   3 — adds `earphoneTranslation`, off for every existing install.
  *   4 — adds `guestSecondLanguage`, none for every existing install.
+ *   5 — adds `keepConversations`, on.
  */
-export const SETTINGS_VERSION = 4;
+export const SETTINGS_VERSION = 5;
 
 function decodePerson(raw: JsonValue | undefined, fallback: PersonConfig): PersonConfig {
   if (!isJsonObject(raw)) return fallback;
@@ -206,6 +212,7 @@ export function decodePersistedSettings(raw: JsonValue | undefined): PersistedSe
     appLanguage,
     earphoneTranslation,
     guestSecondLanguage,
+    keepConversations,
   } = stored;
   return {
     personA: decodePerson(stored.personA, initialState.personA),
@@ -232,6 +239,8 @@ export function decodePersistedSettings(raw: JsonValue | undefined): PersistedSe
     earphoneTranslation: earphoneTranslation === true,
     guestSecondLanguage:
       LANGUAGES.find(l => l.code === guestSecondLanguage)?.code ?? initialState.guestSecondLanguage,
+    // Only a stored `false`, the owner's own refusal, turns it off.
+    keepConversations: keepConversations !== false,
   };
 }
 
@@ -329,6 +338,8 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
 
       setEarphoneTranslation: earphoneTranslation => set({ earphoneTranslation }),
 
+      setKeepConversations: keepConversations => set({ keepConversations }),
+
       setGuestSecondLanguage: guestSecondLanguage => set({ guestSecondLanguage }),
     }),
     {
@@ -348,6 +359,7 @@ export const useSettingsStore = create<SettingsState & SettingsActions>()(
         appLanguage: state.appLanguage,
         earphoneTranslation: state.earphoneTranslation,
         guestSecondLanguage: state.guestSecondLanguage,
+        keepConversations: state.keepConversations,
       }),
     },
   ),

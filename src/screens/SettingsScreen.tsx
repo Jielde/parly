@@ -9,7 +9,7 @@
 // names, then the earphone switch. What is set once is a row that says how it
 // stands and opens in place: translation style, listening mode and speech
 // recognition under "Advanced", then the Mistral account, then the log under
-// "Help". Clearing the history is last, away from everything else. The
+// "Help". The saved conversations and emptying the screen are last. The
 // Mistral account takes the top of the page instead only when the key needs
 // attention. The app's language is the pill beside the title, as on the
 // first screen: it shows a flag and the language's own name, so whoever
@@ -35,6 +35,7 @@ import {
 } from '../store/settingsStore';
 import { formatPeople, parsePeople } from '../app/names';
 import { useConversationStore } from '../store/conversationStore';
+import { useHistoryStore } from '../store/historyStore';
 import { validateMistralApiKey, type KeyValidation } from '../services/auth/validateApiKey';
 import { log } from '../services/log/logStore';
 import { routedSpeechNative } from '../services/tts/routedSpeechNative';
@@ -59,6 +60,7 @@ import { EarphoneTranslation } from './settings/EarphoneTranslation';
 import { OnboardingSteps } from './settings/OnboardingSteps';
 import { Section } from './settings/Section';
 import { SettingRow } from './settings/SettingRow';
+import { SwitchRow } from './settings/SwitchRow';
 import { fieldStyles } from './settings/fieldStyles';
 import {
   connectionCardFor,
@@ -127,6 +129,9 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
   const [choosingSecondLanguage, setChoosingSecondLanguage] = useState(false);
   const closeSecondLanguage = useCallback(() => setChoosingSecondLanguage(false), []);
   const clearConversation = useConversationStore(s => s.clear);
+  const keepConversations = useSettingsStore(s => s.keepConversations);
+  const setKeepConversations = useSettingsStore(s => s.setKeepConversations);
+  const savedCount = useHistoryStore(s => s.conversations.length);
 
   // Decided once, when the screen opens. Deciding it on "is there a key right
   // now" took the guide away at the first pasted character — before anyone
@@ -723,6 +728,21 @@ export function SettingsScreen({ navigation }: Props): React.JSX.Element {
               </Section>
 
               <Section label={ui.settings.history} glyph="history">
+                <SettingRow
+                  first
+                  label={ui.history.title}
+                  value={savedCount === 0 ? ui.history.none : ui.history.count(savedCount)}
+                  onPress={() => navigation.navigate('SavedConversations')}
+                />
+                <SwitchRow
+                  label={ui.history.keep}
+                  hint={ui.history.keepHint}
+                  on={keepConversations}
+                  onChange={setKeepConversations}
+                />
+                <Text variant="serif" tone="fgMuted" style={styles.historyHint}>
+                  {ui.history.keepHint}
+                </Text>
                 <View ref={historyRef} collapsable={false}>
                   {historyCleared ? (
                     <Text
@@ -774,6 +794,7 @@ const styles = StyleSheet.create({
   // Every grey line of the settings face starts at the page's left edge,
   // under its section's caption.
   hintLine: { marginTop: space.sm, lineHeight: 19 },
+  historyHint: { marginBottom: space.lg, lineHeight: 19 },
   // The guide's own, set in a little like the tips of its steps.
   guideHint: { marginTop: space.sm, lineHeight: 19, paddingHorizontal: space.xxs },
   guideLogs: { marginTop: space.xl },
