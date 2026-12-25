@@ -91,7 +91,25 @@ android {
         versionCode ciVersionCode ? ciVersionCode.toInteger() : 1
         versionName ciVersionName ?: "1.0-dev"
     }
+    // The release key, from the environment (CI) or ~/.gradle/gradle.properties.
+    // Never commit it. All four values or none.
+    def releaseSigning = [
+        "PARLY_KEYSTORE_FILE", "PARLY_KEYSTORE_PASSWORD", "PARLY_KEY_ALIAS", "PARLY_KEY_PASSWORD",
+    ].collectEntries { [it, System.getenv(it) ?: project.findProperty(it)] }
+    def hasReleaseKey = releaseSigning.values().every { it }
+    if (!hasReleaseKey && releaseSigning.values().any { it }) {
+        throw new GradleException("Incomplete release signing: missing " +
+            releaseSigning.findAll { !it.value }.keySet().join(", "))
+    }
     signingConfigs {
+        if (hasReleaseKey) {
+            release {
+                storeFile file(releaseSigning.PARLY_KEYSTORE_FILE)
+                storePassword releaseSigning.PARLY_KEYSTORE_PASSWORD
+                keyAlias releaseSigning.PARLY_KEY_ALIAS
+                keyPassword releaseSigning.PARLY_KEY_PASSWORD
+            }
+        }
         debug {
             storeFile file('debug.keystore')
             storePassword 'android'
@@ -104,10 +122,10 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
-            // TODO: Before publishing, generate a production keystore and configure
-            // signing via ~/.gradle/gradle.properties (NEVER commit production keys).
-            // See https://reactnative.dev/docs/signed-apk-android
-            signingConfig signingConfigs.debug
+            // Without the release key this falls back to the public debug key,
+            // for local installs only: anyone can sign an "update" with it. CI
+            // never publishes such a build.
+            signingConfig hasReleaseKey ? signingConfigs.release : signingConfigs.debug
             // Ship arm64 only. Native libs are stored uncompressed, so packing
             // armeabi-v7a + x86 + x86_64 alongside arm64-v8a roughly tripled
             // the APK for device classes that no longer exist (every Android

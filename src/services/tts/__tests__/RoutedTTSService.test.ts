@@ -8,7 +8,7 @@
  * module answers nothing by itself; each test plays the phone's part.
  */
 
-import type { TTSLike, TTSSpeakOutcome } from '../../pipeline/ConversationOrchestrator';
+import type { TTSLike, TTSSpeakOutcome } from '../../pipeline/contracts';
 import type { InstalledVoice } from '../NativeTTSService';
 import {
   ROUTE_RETRY_MS,

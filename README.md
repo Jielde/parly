@@ -121,18 +121,33 @@ npm run lint         # ESLint, then Oxlint + anti-slop
 npm run typecheck    # tsc --noEmit
 ```
 
-CI builds a release APK and publishes a `dev-<sha>` prerelease on every push to `main`.
+CI runs typecheck, lint and tests on every pull request, and before every build. A push to `main` that touches the app then builds a release APK; it is published as a `dev-<sha>` prerelease only when it is signed with the release key (below).
+
+### Signing releases
+
+Without a release key, builds are signed with the debug key committed in this repository. Anyone can sign an "update" with that key, so CI keeps such an APK as a workflow artifact and never publishes it. To set up the real key, once:
+
+```bash
+keytool -genkeypair -v -keystore parly-release.keystore -alias parly \
+  -keyalg RSA -keysize 4096 -validity 10000
+gh secret set PARLY_KEYSTORE_BASE64 --body "$(base64 -w0 parly-release.keystore)"
+gh secret set PARLY_KEYSTORE_PASSWORD
+gh secret set PARLY_KEY_ALIAS --body parly
+gh secret set PARLY_KEY_PASSWORD
+```
+
+Keep the keystore and its password somewhere safe, outside the repository: an app signed with it can never be updated without it. For a local signed build, put `PARLY_KEYSTORE_FILE` (absolute path), `PARLY_KEYSTORE_PASSWORD`, `PARLY_KEY_ALIAS` and `PARLY_KEY_PASSWORD` in `~/.gradle/gradle.properties`. Phones that have a debug-signed build must uninstall it before installing one signed with the new key.
 
 ### anti-slop
 
-Lint runs [anti-slop](https://github.com/dmmulroy/anti-slop) — opinionated Oxlint rules that reject low-evidence typing — with all fifteen rules at `error`. The plugin is vendored at `tools/oxlint/anti-slop/`, as it is meant to be; `.oxlintrc.json` is where it is configured.
+Lint runs [anti-slop](https://github.com/dmmulroy/anti-slop) — opinionated Oxlint rules that reject low-evidence typing — with thirteen of its fifteen rules at `error`. The plugin is vendored at `tools/oxlint/anti-slop/`, as it is meant to be; `.oxlintrc.json` is where it is configured.
 
 What it enforces, in short: values crossing an I/O boundary get decoded there, once, into a named type — not carried around as `unknown` and re-inspected with `typeof` wherever they happen to be used. Two modules exist for that:
 
-- **`src/app/json.ts`** — `JsonValue`, `JsonObject`, and the guards over them. Every runtime `typeof` in the app lives here, which is why `no-runtime-typeof` runs with `allowInTypeGuards`.
+- **`src/app/json.ts`** — `JsonValue`, `JsonObject`, and the guards over them.
 - **`src/app/errors.ts`** — `toError` / `errorMessage` / `isAbortError`, for the one thing a `catch` block never knows the type of.
 
-Two rules are relaxed, both narrowly and both in `.oxlintrc.json` with the reasoning next to them: `allowInTypeGuards` above, and `no-module-mocking` off for the four files that mock native modules — there is no JS implementation of Reanimated, the keychain, the TTS engine or the ONNX runtime to inject under Jest. It stays on everywhere else, so mocking one of *our* modules is still an error: services take their dependencies as parameters instead (the WebSocket factory, the streaming fetcher, the ONNX session factory, `App`'s reachability probe).
+Two rules are off, `no-runtime-typeof` and `no-known-value-widening`, with the reasoning next to them in `.oxlintrc.json`. A third, `no-module-mocking`, is off only for the four files that mock native modules — there is no JS implementation of Reanimated, the keychain, the TTS engine or the ONNX runtime to inject under Jest. It stays on everywhere else, so mocking one of *our* modules is still an error: services take their dependencies as parameters instead (the WebSocket factory, the streaming fetcher, the ONNX session factory, `App`'s reachability probe).
 
 ## Troubleshooting
 
@@ -144,7 +159,7 @@ Two rules are relaxed, both narrowly and both in `.oxlintrc.json` with the reaso
 
 ## Privacy
 
-Parly has no backend. Microphone audio streams directly from your device to Mistral's servers for transcription, and the transcribed text goes to Mistral's chat API for translation — all under **your** API key, governed by [Mistral's terms and privacy policy](https://mistral.ai/terms/). Conversation history lives only in memory on the device and disappears when the session ends. Your API key is kept in the platform secure store and leaves the device only to authenticate against Mistral's API.
+Parly has no backend. Microphone audio streams directly from your device to Mistral's servers for transcription, and the transcribed text goes to Mistral's chat API for translation — all under **your** API key, governed by [Mistral's terms and privacy policy](https://mistral.ai/terms/). Conversation history lives only in memory on the device and disappears when the session ends; what the microphone hears is never written to storage. The diagnostics log is kept on the device, and records timings, languages and lengths, not what was said. Your API key is kept in the platform secure store and leaves the device only to authenticate against Mistral's API.
 
 ## License
 

@@ -1,9 +1,11 @@
 import { Platform, PermissionsAndroid } from 'react-native';
-import { DocumentDirectoryPath } from '@dr.pogodin/react-native-fs';
+import * as RNFS from '@dr.pogodin/react-native-fs';
+import { errorMessage } from '../../app/errors';
 import { log } from '../log/logStore';
 
-// react-native-audio-record: records raw PCM and saves to a WAV file
-// Docs: https://github.com/goodatlas/react-native-audio-record
+// react-native-audio-record: streams raw PCM. As published it also writes every
+// capture to a WAV file; patches/react-native-audio-record+*.patch removes that,
+// because Parly promises that nothing said is kept on the phone.
 import AudioRecord from 'react-native-audio-record';
 
 /** What `AudioRecord.on` hands back — the NativeEventEmitter subscription,
@@ -59,9 +61,33 @@ const BITS_PER_SAMPLE = 16;
 // revert, and it is the only thing to watch for.
 const ANDROID_AUDIO_SOURCE = 6;
 
-// react-native-audio-record prepends getFilesDir() to wavFile, so pass just the filename.
-const RECORDING_FILENAME = 'parly_recording.wav';
-export const RECORDING_PATH = `${DocumentDirectoryPath}/${RECORDING_FILENAME}`;
+// Required by the library's types; the patched native side ignores it.
+const UNUSED_WAV_FILE = 'unused.wav';
+
+/** What builds from before the patch left behind: the last capture, and the
+ *  raw one of a recording the app did not live to finish. */
+const LEFTOVER_RECORDINGS = ['parly_recording.wav', 'temp.pcm'];
+
+/** The two file operations the clean-up needs. */
+interface FileRemover {
+  exists(path: string): Promise<boolean>;
+  unlink(path: string): Promise<void>;
+}
+
+/** Delete recordings an earlier version of the app wrote. Never rejects. */
+export async function deleteLeftoverRecordings(
+  fs: FileRemover = RNFS,
+  directory: string = RNFS.DocumentDirectoryPath,
+): Promise<void> {
+  for (const name of LEFTOVER_RECORDINGS) {
+    const path = `${directory}/${name}`;
+    try {
+      if (await fs.exists(path)) await fs.unlink(path);
+    } catch (e) {
+      log.warn(`[audio] could not delete ${name}: ${errorMessage(e)}`);
+    }
+  }
+}
 
 export class AudioCaptureService {
   private recording = false;
@@ -76,7 +102,7 @@ export class AudioCaptureService {
       channels: CHANNELS,
       bitsPerSample: BITS_PER_SAMPLE,
       audioSource: Platform.OS === 'android' ? ANDROID_AUDIO_SOURCE : 0,
-      wavFile: RECORDING_FILENAME,
+      wavFile: UNUSED_WAV_FILE,
     });
     this.initialized = true;
   }
@@ -118,24 +144,6 @@ export class AudioCaptureService {
     // when recording starts. Info.plist must have NSMicrophoneUsageDescription.
     return true;
   }
-
-  // ── PTT mode ─────────────────────────────────────────────────────────────
-
-  start(): void {
-    if (this.recording) return;
-    this.init();
-    this.recording = true;
-    AudioRecord.start();
-  }
-
-  async stop(): Promise<string> {
-    if (!this.recording) return RECORDING_PATH;
-    this.recording = false;
-    const filePath: string = await AudioRecord.stop();
-    return filePath || RECORDING_PATH;
-  }
-
-  // ── VAD streaming mode ───────────────────────────────────────────────────
 
   /** Start continuous capture, forwarding base64 PCM chunks via callback. */
   startStreaming(onData: (base64Pcm: string) => void): void {

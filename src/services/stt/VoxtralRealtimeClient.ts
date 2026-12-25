@@ -454,8 +454,8 @@ export class VoxtralRealtimeClient {
           // back as a Pydantic extra_forbidden error. 3.x adds a language hint
           // (`language`, or `languages` for 2-5 candidates) and vocabulary
           // biasing (`context_bias`), which is what sessionHintsFor() decides.
-          // Nothing here was ever run against the live 3.x service, so the
-          // hints are sent as a request the server may refuse: see
+          // Mistral does not publish which languages the realtime model takes,
+          // so the hints are sent as a request the server may refuse: see
           // dropHints() below. Names are still repaired downstream (see
           // nameRepair) — the bias is a first line, not a replacement.
           //

@@ -26,7 +26,7 @@ jest.mock('react-native-audio-record', () => ({
 }));
 
 import AudioRecord from 'react-native-audio-record';
-import { AudioCaptureService } from '../AudioCaptureService';
+import { AudioCaptureService, deleteLeftoverRecordings } from '../AudioCaptureService';
 
 describe('AudioCaptureService capture format', () => {
   beforeEach(() => {
@@ -73,6 +73,23 @@ describe('AudioCaptureService capture format', () => {
     await svc.stopStreaming();
     svc.startStreaming(() => {});
     expect(AudioRecord.init).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('deleteLeftoverRecordings', () => {
+  it('deletes what earlier versions recorded, and only what is there', async () => {
+    const unlink = jest.fn().mockResolvedValue(undefined);
+    await deleteLeftoverRecordings(
+      { exists: async path => path.endsWith('.wav'), unlink },
+      '/files',
+    );
+    expect(unlink.mock.calls).toEqual([['/files/parly_recording.wav']]);
+  });
+
+  it('carries on past a file it cannot delete', async () => {
+    const unlink = jest.fn().mockRejectedValue(new Error('busy'));
+    await deleteLeftoverRecordings({ exists: async () => true, unlink }, '/files');
+    expect(unlink).toHaveBeenCalledTimes(2);
   });
 });
 
