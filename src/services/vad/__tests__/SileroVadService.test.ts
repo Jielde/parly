@@ -598,6 +598,59 @@ async function drain(frames = 1): Promise<void> {
   for (let i = 0; i < frames * 4 + 4; i++) await Promise.resolve();
 }
 
+describe('SileroVadService in a loud room', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  /** Loud frames throughout: only the model can tell the voice from the room. */
+  async function hear(probs: number[], svc: SileroVadService): Promise<void> {
+    for (let i = 0; i < probs.length; i++) {
+      svc.feedFrame(voice());
+      await jest.advanceTimersByTimeAsync(32);
+    }
+  }
+  const frames = (n: number, prob: number) => Array.from({ length: n }, () => prob);
+
+  it('ends the turn when the voice stops, once the model has heard one', async () => {
+    const probs = [...frames(10, 0.9), ...frames(25, 0.02)];
+    const svc = new SileroVadService(
+      { silenceHangoverMs: 600 },
+      makeSessionFactory(makeOrtSession(probs)),
+    );
+    await svc.initialize();
+    const onEnd = jest.fn();
+    svc.subscribe(jest.fn(), onEnd);
+    await hear(probs, svc);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    svc.destroy();
+  });
+
+  it('does not start on the noise of the next session either', async () => {
+    const first = [...frames(10, 0.9), ...frames(25, 0.02)];
+    const probs = [...first, ...frames(20, 0.02)];
+    const svc = new SileroVadService({}, makeSessionFactory(makeOrtSession(probs)));
+    await svc.initialize();
+    await hear(first, svc);
+    svc.resetState();
+    const onStart = jest.fn();
+    svc.subscribe(onStart, jest.fn());
+    await hear(frames(20, 0.02), svc);
+    expect(onStart).not.toHaveBeenCalled();
+    svc.destroy();
+  });
+
+  it('keeps listening on loudness while the model has never heard anything', async () => {
+    const probs = frames(10, 0.002);
+    const svc = new SileroVadService({}, makeSessionFactory(makeOrtSession(probs)));
+    await svc.initialize();
+    const onStart = jest.fn();
+    svc.subscribe(onStart, jest.fn());
+    await hear(probs, svc);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    svc.destroy();
+  });
+});
+
 describe('SileroVadService energy hysteresis', () => {
   // Loud enough to open a turn; the peak of an ordinary sentence on device.
   const LOUD = frameAtRms(0.1);

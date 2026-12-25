@@ -28,3 +28,21 @@ export function formatLongDate(isoDate: string, language: string): string {
     return isoDate;
   }
 }
+
+/** A moment as the reader's clock and calendar show it: '25 décembre 21:08'.
+ *  The year appears only when it is not this one. */
+export function formatMoment(at: number, language: string, now: number = Date.now()): string {
+  const date = new Date(at);
+  const thisYear = date.getFullYear() === new Date(now).getFullYear();
+  try {
+    return new Intl.DateTimeFormat(language, {
+      year: thisYear ? undefined : 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}

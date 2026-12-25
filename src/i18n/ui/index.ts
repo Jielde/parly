@@ -40,5 +40,5 @@ export {
   type UiLanguageCode,
 } from './registry';
 export { deviceLocale } from './deviceLocale';
-export { formatLongDate } from './formatDate';
+export { formatLongDate, formatMoment } from './formatDate';
 export { useUi, useUiLanguage } from './useUi';
