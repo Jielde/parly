@@ -156,7 +156,7 @@ jobs:
           retention-days: 7
 
       - name: Create GitHub pre-release with APK
-        if: steps.signing.outputs.release_key == 'true'
+        if: steps.signing.outputs.release_key == 'true' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: dev-${{ steps.locate.outputs.sha_short }}
