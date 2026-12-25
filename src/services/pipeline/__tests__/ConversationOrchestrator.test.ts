@@ -1,16 +1,16 @@
-import {
-  ConversationOrchestrator,
-  type AudioCapture,
-  type OrchestratorConfig,
-  type VoxtralLike,
-  type TranslatorLike,
-  type TTSLike,
-  type TTSSpeakOutcome,
-  type VadLike,
-} from '../ConversationOrchestrator';
+import { ConversationOrchestrator } from '../ConversationOrchestrator';
+import type {
+  AudioCapture,
+  OrchestratorConfig,
+  VoxtralLike,
+  TranslatorLike,
+  TTSLike,
+  TTSSpeakOutcome,
+  VadLike,
+} from '../contracts';
 import { useConversationStore } from '../../../store/conversationStore';
 import { getAudioLevel, resetAudioLevel } from '../../audio/audioLevelBus';
-import { log } from '../../log/logStore';
+import { clearLogs, exportLogsAsText, log } from '../../log/logStore';
 import {
   DEFAULT_VOXTRAL_REALTIME_MODEL,
   VOXTRAL_REALTIME_LEGACY,
@@ -2986,6 +2986,84 @@ describe('ConversationOrchestrator (Japanese)', () => {
     await tick();
 
     expect(useConversationStore.getState().hfUnroutedSpeaker).toBeNull();
+    await o.disableHandsFree();
+  });
+});
+
+// ── What the diagnostics log may hold ────────────────────────────────────────
+//
+// It is kept on disk and has a Share button, so nothing anyone said may be in
+// it, whichever way the turn went.
+
+describe('ConversationOrchestrator (nothing said reaches the log)', () => {
+  function make(people: readonly string[] = []) {
+    const m = makeMocks();
+    const o = new ConversationOrchestrator(m);
+    o.configure({ apiKey: 'sk-test', translationModel: 'mistral-small-latest', people });
+    m.translator.translateStream.mockImplementation(async args => {
+      args.onSentence('Good morning.');
+      args.onDone('Good morning.');
+    });
+    clearLogs();
+    return { m, o };
+  }
+  const wait = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+  it('push-to-talk: a transcript dropped for its script', async () => {
+    const { m, o } = make();
+    const turn = o.beginTurn({ speakerId: 'person_a', sourceLang: 'fr', targetLang: 'en' });
+    await wait(10);
+    m.fireVoxtralFinal('Привет, как дела?');
+    await turn;
+
+    const text = exportLogsAsText();
+    expect(text).toContain('not written in fr');
+    expect(text).not.toContain('Привет');
+  });
+
+  it('hands-free: an utterance that could not be routed', async () => {
+    const { m, o } = make();
+    await o.enableHandsFree('es', 'en');
+    m.fireVadStart();
+    m.fireVadEnd();
+    m.resolveFlush('Привет, как дела?', 'es');
+    await wait(50);
+
+    const text = exportLogsAsText();
+    expect(text).toContain('unrouted utterance');
+    expect(text).not.toContain('Привет');
+    await o.disableHandsFree();
+  });
+
+  it('hands-free: a tag overridden, a name repaired and a full turn', async () => {
+    const { m, o } = make(['Cycy']);
+    await o.enableHandsFree('es', 'en');
+    m.fireVadStart();
+    m.fireVadEnd();
+    m.resolveFlush('Buenos días, ¿qué tal está Sisi?', 'en');
+    await wait(400);
+
+    const text = exportLogsAsText();
+    expect(text).toContain('transcript overrides audio tag');
+    expect(text).toContain('"nameRepairs":1');
+    expect(text).not.toMatch(/Buenos|Sisi|Cycy/);
+    await o.disableHandsFree();
+  });
+
+  it('hands-free: a guessed direction that returned its own input', async () => {
+    const { m, o } = make();
+    m.translator.translateStream.mockImplementation(async args => {
+      args.onDone(args.sourceText);
+    });
+    await o.enableHandsFree('es', 'en');
+    m.fireVadStart();
+    m.fireVadEnd();
+    m.resolveFlush('Genial.');
+    await wait(50);
+
+    const text = exportLogsAsText();
+    expect(text).toContain('returned its own input');
+    expect(text).not.toContain('Genial');
     await o.disableHandsFree();
   });
 });

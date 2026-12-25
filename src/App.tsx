@@ -9,6 +9,7 @@ import { LanguagePairScreen } from './screens/LanguagePairScreen';
 import { ConversationScreen } from './screens/ConversationScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { LogsScreen } from './screens/LogsScreen';
+import { deleteLeftoverRecordings } from './services/audio/AudioCaptureService';
 import { nativeTTSService } from './services/tts/NativeTTSService';
 import { initNetworkMonitor, disposeNetworkMonitor } from './services/network/monitor';
 import { createMistralProbe } from './services/network/mistralProbe';
@@ -54,6 +55,7 @@ export default function App({ probe }: AppProps = {}): React.JSX.Element {
   useEffect(() => {
     log.info('[App] mount — initializing services');
     void nativeTTSService.init();
+    void deleteLeftoverRecordings();
 
     let unsubscribeApiKey: (() => void) | null = null;
     let saveTimer: ReturnType<typeof setTimeout> | null = null;

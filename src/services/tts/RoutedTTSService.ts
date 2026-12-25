@@ -29,7 +29,7 @@
 import type { PersonId } from '../../app/types';
 import { errorMessage } from '../../app/errors';
 import { log } from '../log/logStore';
-import type { TTSLike, TTSSpeakOutcome } from '../pipeline/ConversationOrchestrator';
+import type { TTSLike, TTSSpeakOutcome } from '../pipeline/contracts';
 import {
   ENQUEUE_TIMEOUT_MS,
   PLAYBACK_TIMEOUT_MS,
