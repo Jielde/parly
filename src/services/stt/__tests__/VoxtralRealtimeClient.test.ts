@@ -1273,3 +1273,53 @@ describe('VoxtralRealtimeClient — events it does not use', () => {
     expect(svc.currentState).toBe('streaming');
   });
 });
+
+describe('voice labels', () => {
+  async function session(diarize: boolean) {
+    const fake = createFakeWs();
+    const client = new VoxtralRealtimeClient(fake.factory);
+    const pieces: Array<[string, string | null]> = [];
+    const rec = recording();
+    const started = client.start(
+      { apiKey: 'k', sessionMode: true, languages: ['ja', 'fr'], diarize },
+      { ...rec.callbacks, onPiece: (text, voice) => pieces.push([text, voice]) },
+    );
+    fake.ws.fire('open');
+    fake.ws.fire('message', JSON.stringify({ type: 'session.created' }));
+    return { fake, client, pieces, started, partials: rec.partials };
+  }
+  const segment = JSON.stringify({ type: 'transcription.segment', text: 'はい', speaker_id: 'speaker_2' });
+  const updated = JSON.stringify({ type: 'session.updated' });
+
+  it('are asked for and handed on with each piece', async () => {
+    const s = await session(true);
+    s.fake.ws.fire('message', updated);
+    await s.started;
+    expect(JSON.parse(s.fake.ws.sent[0]).session.diarize).toBe(true);
+    s.fake.ws.fire('message', segment);
+    expect(s.pieces).toEqual([['はい', 'speaker_2']]);
+    expect(s.partials).toEqual(['はい']);
+    s.client.cancel();
+  });
+
+  it('are neither asked for nor read otherwise', async () => {
+    const s = await session(false);
+    s.fake.ws.fire('message', updated);
+    await s.started;
+    expect(JSON.parse(s.fake.ws.sent[0]).session).not.toHaveProperty('diarize');
+    s.fake.ws.fire('message', segment);
+    expect(s.pieces).toEqual([]);
+    s.client.cancel();
+  });
+
+  it('are done without when the server refuses them', async () => {
+    const s = await session(true);
+    s.fake.ws.fire('message', JSON.stringify({ type: 'error', error: { message: 'no diarize' } }));
+    expect(JSON.parse(s.fake.ws.sent[1]).session).not.toHaveProperty('diarize');
+    s.fake.ws.fire('message', updated);
+    await s.started;
+    s.fake.ws.fire('message', JSON.stringify({ type: 'transcription.text.delta', text: 'はい' }));
+    expect(s.pieces).toEqual([['はい', null]]);
+    s.client.cancel();
+  });
+});

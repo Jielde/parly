@@ -29,7 +29,15 @@ export type SummaryResult =
   | { readonly status: 'network' }
   | { readonly status: 'failed' };
 
-export function summaryPrompt(language: string): string {
+/** Added when the owner followed other people talking. */
+const FOLLOWED = [
+  `This time the owner mostly listened to other people talking among themselves: lines start with`,
+  `VOICE and a number. The numbers come from software that can give two people the same one, so use`,
+  `them only to follow the exchange and never write them. The points are what was said and decided,`,
+  `and whatever concerns the owner.`,
+].join(' ');
+
+export function summaryPrompt(language: string, followed = false): string {
   return [
     `You write a short memo of a conversation that took place through a translation app, for the`,
     `owner of the phone, who will reread it days later. The user message is the transcript:`,
@@ -52,6 +60,7 @@ export function summaryPrompt(language: string): string {
     `its time or condition: a bill or tax to pay later, a time to be somewhere, a medicine to take,`,
     `something to bring, somewhere they said they would go. List it here even if a point already`,
     `mentions it. Empty only if nothing was left to do.`,
+    ...(followed ? [FOLLOWED] : []),
   ].join(' ');
 }
 
@@ -59,11 +68,13 @@ export function transcriptOf(conversation: SavedConversation): string {
   // The owner's side of each turn, with the original beside it: names and
   // numbers are surest in the words that were actually spoken.
   return conversation.turns
-    .map((t) =>
-      t.speakerId === 'person_a'
-        ? `OWNER: ${t.sourceText}`
-        : `OTHER: ${t.translatedText} [original: ${t.sourceText}]`,
-    )
+    .map((t) => {
+      if (t.speakerId === 'person_a') return `OWNER: ${t.sourceText}`;
+      const who = t.voice === undefined ? 'OTHER' : `VOICE ${t.voice}`;
+      return t.sourceText === t.translatedText
+        ? `${who}: ${t.sourceText}`
+        : `${who}: ${t.translatedText} [original: ${t.sourceText}]`;
+    })
     .join('\n')
     .slice(-MAX_TRANSCRIPT_CHARS);
 }
@@ -83,6 +94,8 @@ export async function summarizeConversation(
   apiKey: string,
 ): Promise<SummaryResult> {
   if (!isSendableKey(apiKey)) return { status: 'account' };
+  const language = getLanguage(ownerLanguageOf(conversation)).name;
+  const followed = conversation.turns.some((t) => t.voice !== undefined);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
   try {
@@ -95,7 +108,7 @@ export async function summarizeConversation(
         reasoning_effort: 'none',
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: summaryPrompt(getLanguage(ownerLanguageOf(conversation)).name) },
+          { role: 'system', content: summaryPrompt(language, followed) },
           { role: 'user', content: transcriptOf(conversation) },
         ],
       }),

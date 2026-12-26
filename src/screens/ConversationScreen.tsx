@@ -486,6 +486,18 @@ export function ConversationScreen({ navigation }: Props): React.JSX.Element {
               {/* The pill lives on BOTH edges — connection state must be
                   readable without turning the phone around. */}
               <NetworkPill state={networkState} lang={personA.language} />
+              {!keyBlocked && hasLanguages && (
+                <Pressable
+                  style={[styles.settingsHit, styles.followHit]}
+                  onPress={() => navigation.navigate('Follow')}
+                  hitSlop={{ top: 8, bottom: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={ui.follow.title}>
+                  <Text variant="serif" tone="fgMuted" maxFontSizeMultiplier={CHROME_MAX_FONT_SCALE}>
+                    {ui.follow.link}
+                  </Text>
+                </Pressable>
+              )}
               <View style={styles.edgeGap} />
               <Pressable
                 style={styles.settingsHit}
@@ -588,6 +600,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.sm,
     marginRight: -space.sm,
   },
+  // Between two neighbours, not at the margin: no overhang, and no gap of its
+  // own beyond the padding.
+  followHit: { marginRight: 0, paddingRight: 0 },
   bottomEdge: {
     flexDirection: 'row',
     alignItems: 'center',

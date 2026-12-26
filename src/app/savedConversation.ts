@@ -13,6 +13,9 @@ export interface SavedTurn {
   readonly sourceText: string;
   readonly translatedText: string;
   readonly at: number;
+  /** Which voice it was, counted from 1, in a conversation the owner followed
+   *  (screens/FollowScreen) instead of taking part in. */
+  readonly voice?: number;
 }
 
 export interface ConversationSummary {
@@ -57,11 +60,13 @@ export function ownerLanguageOf(conversation: SavedConversation): string {
 
 /** The languages the other person used, first heard first. */
 export function guestLanguagesOf(conversation: SavedConversation): readonly string[] {
-  return [
-    ...new Set(
-      conversation.turns.map((t) => (t.speakerId === 'person_b' ? t.sourceLang : t.targetLang)),
-    ),
-  ];
+  const owner = ownerLanguageOf(conversation);
+  const heard = new Set(
+    conversation.turns.map((t) => (t.speakerId === 'person_b' ? t.sourceLang : t.targetLang)),
+  );
+  // In a followed conversation somebody may have spoken the owner's language.
+  if (heard.size > 1) heard.delete(owner);
+  return [...heard];
 }
 
 /** What the owner reads of a turn: their own words, or the translation. */
@@ -86,18 +91,24 @@ export function asPlainText(conversation: SavedConversation, heading: string): s
           '',
         ];
   const said = conversation.turns.map(
-    (t) => `${t.speakerId === 'person_a' ? '→' : '←'} ${ownerTextOf(t)}\n   ${guestTextOf(t)}`,
+    (t) => {
+      const who = t.voice === undefined ? (t.speakerId === 'person_a' ? '→' : '←') : `(${t.voice})`;
+      const read = ownerTextOf(t);
+      const original = guestTextOf(t);
+      return original === read ? `${who} ${read}` : `${who} ${read}\n   ${original}`;
+    },
   );
   return [heading, '', ...summed, ...said].join('\n');
 }
 
 function decodeTurn(raw: JsonValue): SavedTurn | null {
   if (!isJsonObject(raw)) return null;
-  const { id, speakerId, sourceLang, targetLang, sourceText, translatedText, at } = raw;
+  const { id, speakerId, sourceLang, targetLang, sourceText, translatedText, at, voice } = raw;
   if (speakerId !== 'person_a' && speakerId !== 'person_b') return null;
   if (!isString(id) || !isString(sourceLang) || !isString(targetLang)) return null;
   if (!isString(sourceText) || !isString(translatedText) || !isNumber(at)) return null;
-  return { id, speakerId, sourceLang, targetLang, sourceText, translatedText, at };
+  const turn: SavedTurn = { id, speakerId, sourceLang, targetLang, sourceText, translatedText, at };
+  return isNumber(voice) ? { ...turn, voice } : turn;
 }
 
 const texts = (raw: JsonValue | undefined): readonly string[] =>

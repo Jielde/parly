@@ -147,6 +147,33 @@ export const en = {
     deleteFailed: 'Not everything could be deleted. Try again.',
   },
 
+  // Following other people's conversation (FollowScreen).
+  follow: {
+    // One short word: it sits beside "settings" at the edge of the conversation.
+    link: 'group',
+    title: 'Follow a conversation',
+    intro: 'Put the phone in the middle of the people talking. Parly translates everything they say, without stopping, and never speaks out loud.',
+    languages: (from: string, to: string) => `${from} → ${to}`,
+    tips: 'Keep Parly on the screen while it listens, and tell the people around you that it does.',
+    start: 'Start listening',
+    stop: 'Stop',
+    starting: 'Starting…',
+    listening: 'Listening…',
+    reconnecting: 'Connection lost. Trying again…',
+    voice: 'Translation in the earphone',
+    voiceHint: 'Reads each translation into your earphone while Parly goes on listening.',
+    voiceStates: {
+      ready: 'When the conversation goes too fast, some sentences are only shown.',
+      'no-earphone': 'Connect an earphone to hear the translation. Without one it is only shown: the microphone would hear the loudspeaker.',
+      'no-voice': 'This phone has no voice for your language, so the translation is only shown.',
+      unavailable: 'This phone did not play the voice in the earphone, so the translation is only shown.',
+    },
+    person: (n: number) => `Person ${n}`,
+    numbers: 'The numbers tell voices apart. They can be wrong: two similar voices may share one.',
+    problem: 'Something went wrong. Try again.',
+    failed: 'Not translated',
+  },
+
   key: {
     cards: {
       valid: {

@@ -142,6 +142,33 @@ export const es: UiStrings = {
     deleteFailed: 'No se ha podido eliminar todo. Inténtalo de nuevo.',
   },
 
+  // Following other people's conversation (FollowScreen).
+  follow: {
+    // One short word: it sits beside "settings" at the edge of the conversation.
+    link: 'grupo',
+    title: 'Seguir una conversación',
+    intro: 'Pon el teléfono en medio de las personas que hablan. Parly traduce todo lo que dicen, sin parar, y nunca habla en voz alta.',
+    languages: (from: string, to: string) => `${from} → ${to}`,
+    tips: 'Deja Parly en pantalla mientras escucha y avisa a las personas que te rodean.',
+    start: 'Empezar a escuchar',
+    stop: 'Parar',
+    starting: 'Iniciando…',
+    listening: 'Escuchando…',
+    reconnecting: 'Conexión perdida. Reintentando…',
+    voice: 'Traducción en el auricular',
+    voiceHint: 'Lee cada traducción en tu auricular mientras Parly sigue escuchando.',
+    voiceStates: {
+      ready: 'Si la conversación va muy rápido, algunas frases solo se muestran.',
+      'no-earphone': 'Conecta un auricular para oír la traducción. Sin él solo se muestra: el micrófono oiría el altavoz.',
+      'no-voice': 'Este teléfono no tiene voz para tu idioma: la traducción solo se muestra.',
+      unavailable: 'Este teléfono no envió la voz al auricular: la traducción solo se muestra.',
+    },
+    person: (n: number) => `Persona ${n}`,
+    numbers: 'Los números distinguen las voces. Pueden equivocarse: dos voces parecidas a veces comparten uno.',
+    problem: 'Algo salió mal. Inténtalo de nuevo.',
+    failed: 'Sin traducir',
+  },
+
   key: {
     cards: {
       valid: {

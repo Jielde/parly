@@ -142,6 +142,33 @@ export const de: UiStrings = {
     deleteFailed: 'Es konnte nicht alles gelöscht werden. Versuchen Sie es erneut.',
   },
 
+  // Following other people's conversation (FollowScreen).
+  follow: {
+    // One short word: it sits beside "settings" at the edge of the conversation.
+    link: 'Gruppe',
+    title: 'Einem Gespräch folgen',
+    intro: 'Legen Sie das Telefon in die Mitte der Sprechenden. Parly übersetzt alles ohne Pause und spricht nie laut.',
+    languages: (from: string, to: string) => `${from} → ${to}`,
+    tips: 'Lassen Sie Parly beim Zuhören auf dem Bildschirm und sagen Sie den Menschen um Sie herum Bescheid.',
+    start: 'Zuhören starten',
+    stop: 'Beenden',
+    starting: 'Startet…',
+    listening: 'Hört zu…',
+    reconnecting: 'Verbindung verloren. Neuer Versuch…',
+    voice: 'Übersetzung im Ohrhörer',
+    voiceHint: 'Liest jede Übersetzung in Ihren Ohrhörer, während Parly weiter zuhört.',
+    voiceStates: {
+      ready: 'Wenn das Gespräch zu schnell ist, werden manche Sätze nur angezeigt.',
+      'no-earphone': 'Verbinden Sie einen Ohrhörer, um die Übersetzung zu hören. Ohne ihn wird sie nur angezeigt: Das Mikrofon würde den Lautsprecher hören.',
+      'no-voice': 'Dieses Telefon hat keine Stimme für Ihre Sprache: Die Übersetzung wird nur angezeigt.',
+      unavailable: 'Dieses Telefon hat die Stimme nicht in den Ohrhörer geleitet: Die Übersetzung wird nur angezeigt.',
+    },
+    person: (n: number) => `Person ${n}`,
+    numbers: 'Die Nummern unterscheiden Stimmen. Sie können falsch sein: Ähnliche Stimmen teilen sich manchmal eine.',
+    problem: 'Etwas ist schiefgelaufen. Versuchen Sie es noch einmal.',
+    failed: 'Nicht übersetzt',
+  },
+
   key: {
     cards: {
       valid: {

@@ -22,6 +22,7 @@ import { nativeTTSService } from '../services/tts/NativeTTSService';
 import { useHistoryStore } from '../store/historyStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { Button, Surface, Text, color, haptics, radius, space } from '../ui';
+import { VoiceBadge } from './follow/VoiceBadge';
 import { ConfirmAction } from './settings/ConfirmAction';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'SavedConversation'>;
@@ -116,12 +117,15 @@ function TurnRow({ turn, onPress }: { readonly turn: SavedTurn; readonly onPress
         mine ? styles.mine : styles.theirs,
         pressed && styles.pressed,
       ]}>
+      {turn.voice !== undefined && <VoiceBadge voice={turn.voice} style={styles.badge} />}
       <Text variant="body" tone="fg">
         {ownerTextOf(turn)}
       </Text>
-      <Text variant="bodySmall" tone="fgMuted" style={styles.other}>
-        {guestTextOf(turn)}
-      </Text>
+      {guestTextOf(turn) !== ownerTextOf(turn) && (
+        <Text variant="bodySmall" tone="fgMuted" style={styles.other}>
+          {guestTextOf(turn)}
+        </Text>
+      )}
     </Pressable>
   );
 }
@@ -223,5 +227,6 @@ const styles = StyleSheet.create({
   theirs: { alignSelf: 'flex-start', borderColor: color.accentBEdge },
   pressed: { opacity: 0.6 },
   other: { marginTop: space.xxs },
+  badge: { marginBottom: space.xs },
   footer: { marginTop: space.xl, gap: space.sm },
 });

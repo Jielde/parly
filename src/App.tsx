@@ -7,6 +7,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LanguagePairScreen } from './screens/LanguagePairScreen';
 import { ConversationScreen } from './screens/ConversationScreen';
+import { FollowScreen } from './screens/FollowScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { LogsScreen } from './screens/LogsScreen';
 import { SavedConversationScreen } from './screens/SavedConversationScreen';
@@ -119,6 +120,20 @@ export default function App({ probe }: AppProps = {}): React.JSX.Element {
             }}>
             <Stack.Screen name="LanguagePair" component={LanguagePairScreen} />
             <Stack.Screen name="Conversation" component={ConversationScreen} />
+            <Stack.Screen
+              name="Follow"
+              component={FollowScreen}
+              options={{
+                headerShown: true,
+                headerStyle: { backgroundColor: color.bg },
+                headerTintColor: color.fgMuted,
+                headerTitleStyle: { fontWeight: '400', fontSize: 16 },
+                headerTitle: ui.follow.title,
+                headerBackTitle: '',
+                headerShadowVisible: false,
+                animation: 'slide_from_bottom',
+              }}
+            />
             <Stack.Screen
               name="Settings"
               component={SettingsScreen}

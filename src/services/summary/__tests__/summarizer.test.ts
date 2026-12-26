@@ -61,3 +61,14 @@ it('reports a lost connection, and never sends an unsendable key', async () => {
   expect(await summarizeConversation(conversation, 'clé — pas une clé')).toEqual({ status: 'account' });
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
+
+it('tells voices apart in a conversation the owner followed', async () => {
+  const followed: SavedConversation = {
+    ...conversation,
+    turns: conversation.turns.map((t) => ({ ...t, speakerId: 'person_b', targetLang: 'fr', voice: 2 })),
+  };
+  expect(transcriptOf(followed)).toContain('VOICE 2: Chambre 302 [original: Room 302]');
+  const sent = answer(200, GOOD);
+  await summarizeConversation(followed, 'sk-key');
+  expect(sent.mock.calls[0][1].body).toContain('listened to other people');
+});

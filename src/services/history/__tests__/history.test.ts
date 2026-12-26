@@ -159,3 +159,14 @@ describe('saved conversations', () => {
     );
   });
 });
+
+it('keeps the voice numbers of a followed conversation, and does not print a line twice', async () => {
+  const { fs } = fakeFs();
+  const files = conversationFilesOn(fs);
+  const heard: SavedTurn = { ...saved('v', T0), speakerId: 'person_b', sourceLang: 'ja', targetLang: 'fr', voice: 3 };
+  const own: SavedTurn = { ...heard, id: 'w', sourceLang: 'fr', sourceText: 'Oui.', translatedText: 'Oui.', voice: 1 };
+  const conversation = { id: 'v', startedAt: T0, turns: [heard, own], summary: null };
+  await files.save(conversation);
+  expect(await files.loadAll()).toEqual([conversation]);
+  expect(asPlainText(conversation, 'Hier')).toBe('Hier\n\n(3) traduit v\n   dit v\n(1) Oui.');
+});

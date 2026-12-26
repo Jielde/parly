@@ -140,6 +140,33 @@ export const ja: UiStrings = {
     deleteFailed: '一部を削除できませんでした。もう一度お試しください。',
   },
 
+  // Following other people's conversation (FollowScreen).
+  follow: {
+    // One short word: it sits beside "settings" at the edge of the conversation.
+    link: 'グループ',
+    title: '会話を聞き取る',
+    intro: '話している人たちの真ん中にスマートフォンを置いてください。Parlyは止まらずにすべてを翻訳し、声に出すことはありません。',
+    languages: (from: string, to: string) => `${from} → ${to}`,
+    tips: '聞き取り中はParlyを画面に表示したままにし、周りの人にもひとこと伝えてください。',
+    start: '聞き取りを始める',
+    stop: '停止',
+    starting: '準備中…',
+    listening: '聞き取り中…',
+    reconnecting: '接続が切れました。再接続しています…',
+    voice: 'イヤホンで翻訳を聞く',
+    voiceHint: 'Parlyが聞き取りを続けながら、翻訳をイヤホンで読み上げます。',
+    voiceStates: {
+      ready: '会話が速すぎるときは、一部の文は画面だけに表示されます。',
+      'no-earphone': '翻訳を聞くにはイヤホンを接続してください。ないときは表示のみです。スピーカーの音をマイクが拾ってしまうためです。',
+      'no-voice': 'このスマートフォンにはあなたの言語の音声がないため、翻訳は表示のみです。',
+      unavailable: '音声をイヤホンに送れなかったため、翻訳は表示のみです。',
+    },
+    person: (n: number) => `${n}人目`,
+    numbers: '番号は声の違いを示します。似た声は同じ番号になることがあります。',
+    problem: '問題が発生しました。もう一度お試しください。',
+    failed: '翻訳できませんでした',
+  },
+
   key: {
     cards: {
       valid: {

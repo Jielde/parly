@@ -13,7 +13,8 @@
 //   transcription.text.delta   — incremental partial text (payload.text)
 //   transcription.done         — final result (payload.text, payload.language)
 //   transcription.language     — language detected (payload.audio_language)
-//   transcription.segment      — emitted but ignored today
+//   transcription.segment      — with `diarize` on, in place of text.delta: the
+//                                same words with a speaker label. Else ignored
 //   transcription.flush_done   — 3.x answer to input_audio.flush_now; we never
 //                                send that, so it is recognised and ignored
 //   turn.*                     — 3.x turn detection; off unless asked for,
@@ -132,6 +133,7 @@ export interface SessionHints {
   readonly language?: string;
   readonly languages?: readonly string[];
   readonly context_bias?: readonly string[];
+  readonly diarize?: true;
 }
 
 function distinct(values: readonly string[]): string[] {
@@ -152,6 +154,7 @@ export function sessionHintsFor(
   model: string,
   languages: readonly string[] = [],
   contextBias: readonly string[] = [],
+  diarize = false,
 ): SessionHints | null {
   if (!isVoxtral3Model(model)) return null;
 
@@ -176,11 +179,14 @@ export function sessionHintsFor(
   const bias = distinct(contextBias.map((entry) => entry.trim()).filter(Boolean))
     .slice(0, MAX_CONTEXT_BIAS_ENTRIES);
 
-  if (language === undefined && candidates === undefined && bias.length === 0) return null;
+  if (language === undefined && candidates === undefined && bias.length === 0 && !diarize) {
+    return null;
+  }
   return {
     language,
     languages: candidates,
     context_bias: bias.length > 0 ? bias : undefined,
+    diarize: diarize ? true : undefined,
   };
 }
 
@@ -189,6 +195,7 @@ function describeHints(hints: SessionHints): string {
   if (hints.language !== undefined) parts.push(`language=${hints.language}`);
   if (hints.languages !== undefined) parts.push(`languages=${hints.languages.join(',')}`);
   if (hints.context_bias !== undefined) parts.push(`context_bias=${hints.context_bias.length}`);
+  if (hints.diarize) parts.push('diarize');
   return parts.join(' ');
 }
 
@@ -234,6 +241,9 @@ export interface SegmentClose {
 export interface StreamingCallbacks {
   /** Fires with the current partial transcript as text-deltas arrive. */
   readonly onPartial: (partialText: string) => void;
+  /** Each new piece of text as it arrives, with the label of the voice it came
+   *  from — null when the session was not asked for labels, or refused them. */
+  readonly onPiece?: (text: string, voice: string | null) => void;
   /** Fires once with the final transcript. In PTT mode the service is closed
    *  after; in session mode the connection stays open. */
   readonly onFinal: (finalText: string, language?: string) => void;
@@ -257,6 +267,10 @@ export interface StreamingStartOptions {
   readonly languages?: readonly string[];
   /** Names and terms to spell right (`context_bias`). 3.x models only. */
   readonly contextBias?: readonly string[];
+  /** Label each piece of text with the voice it came from. 3.x models only.
+   *  Labels hold for this connection and mean nothing on the next one, and
+   *  `input_audio.flush` (closeSegment) resets them. */
+  readonly diarize?: boolean;
 }
 
 /** Voxtral speaks JSON text frames; a binary frame is not part of the protocol
@@ -407,7 +421,13 @@ export class VoxtralRealtimeClient {
       throw new Error('That API key cannot be used — check it in Settings.');
     }
     const headers = { Authorization: `Bearer ${options.apiKey.trim()}` };
-    const requestedHints = sessionHintsFor(model, options.languages, options.contextBias);
+    const requestedHints = sessionHintsFor(
+      model,
+      options.languages,
+      options.contextBias,
+      options.diarize,
+    );
+    const labelled = requestedHints?.diarize === true;
 
     log.info(
       `[voxtral] connecting model=${model} sessionMode=${this.sessionMode} ` +
@@ -470,6 +490,7 @@ export class VoxtralRealtimeClient {
             language: carried?.language,
             languages: carried?.languages,
             context_bias: carried?.context_bias,
+            diarize: carried?.diarize,
           };
           try {
             ws.send(JSON.stringify({ type: 'session.update', session }));
@@ -581,13 +602,17 @@ export class VoxtralRealtimeClient {
             return;
           }
 
-          if (type === 'transcription.text.delta') {
+          if (
+            type === 'transcription.text.delta' ||
+            (labelled && type === 'transcription.segment')
+          ) {
             // Messages are handled in order: words mean the update is behind us.
             this.hintsUnanswered = false;
             const delta = asText(frame.text);
             if (delta) {
               this.accumulatedText += delta;
               this.callbacks?.onPartial(this.accumulatedText);
+              this.callbacks?.onPiece?.(delta, asText(frame.speaker_id) ?? null);
             }
             return;
           }
@@ -653,7 +678,7 @@ export class VoxtralRealtimeClient {
             return;
           }
 
-          // Recognised and deliberately unused: diarised segments, the answer
+          // Recognised and deliberately unused: segments nobody asked for, the answer
           // to a flush_now we never send (segments are closed with the legacy
           // input_audio.flush → transcription.done), and turn detection we
           // never switch on. Named here so none of them reads as a surprise.
