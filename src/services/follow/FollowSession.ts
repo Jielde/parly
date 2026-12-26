@@ -22,8 +22,11 @@ import { classifyRoomText, whichLanguage } from '../pipeline/textLangId';
 import { sameUtterance } from '../pipeline/utteranceText';
 import { buildNameIndex, repairNames, type NameIndex } from '../stt/nameRepair';
 import type { StreamingCallbacks, StreamingStartOptions } from '../stt/VoxtralRealtimeClient';
+import type { ClipRequest } from '../stt/transcribeClip';
 import type { EarphoneVoice } from './EarphoneVoice';
+import { RecentAudio } from './RecentAudio';
 import { LineSplitter, endsSentence, type HeardLine } from './lineSplitter';
+import { matchTranscript } from './matchTranscript';
 
 /** A pause this long ends a line that has no full stop. Long enough for a
  *  breath: half a sentence translates badly. */
@@ -33,9 +36,19 @@ export const PAUSE_AFTER_SENTENCE_MS = 500;
 /** Sentences translated at once. They arrive every two seconds or so and take
  *  less than that, so this only fills up on a slow network. */
 const MAX_TRANSLATING = 3;
-const RETRY_TRANSLATION_MS = 1_000;
+/** Waits between tries. The last one outlasts a rate limit of a few seconds. */
+const RETRY_TRANSLATION_MS = [1_000, 4_000] as const;
 const RECONNECT_MS = [0, 1_000, 2_000, 5_000, 10_000] as const;
-const HISTORY_AS_CONTEXT = 3;
+const HISTORY_AS_CONTEXT = 8;
+
+/** What is heard again before a line, on top of the line: without what leads up
+ *  to it, a short sentence is understood worse the second time, not better. */
+const LEAD_MS = 6_000;
+/** From a word being said to its letters arriving, and a little more. */
+const TRANSCRIPT_LAG_MS = 1_200;
+const MAX_CLIP_MS = 20_000;
+/** Past this the live transcript will do. It usually takes 0.6 s. */
+const SECOND_HEARING_TIMEOUT_MS = 2_500;
 
 /** Trying again cannot help: the owner has to do something first. */
 const FATAL: readonly NoticeKey[] = ['keyInvalid', 'noApiAccess'];
@@ -63,6 +76,8 @@ export interface FollowDeps {
   /** A new one for each connection. */
   readonly createTranscriber: () => Transcriber;
   readonly translator: Pick<TranslatorLike, 'translateStream'>;
+  /** Hears a clip again, with the slower and surer model. */
+  readonly transcribeClip: (request: ClipRequest) => Promise<string>;
   readonly voice: Pick<EarphoneVoice, 'open' | 'close' | 'say' | 'silence'>;
   readonly store: typeof useFollowStore;
   /** Let go of the microphone, if the conversation screen still has it. */
@@ -79,8 +94,12 @@ interface Job {
   readonly id: number;
   readonly at: number;
   readonly voice: number | null;
-  readonly text: string;
+  /** As first heard; replaced by the second hearing when there is one. */
+  text: string;
   readonly language: string;
+  /** The audio of the line and what led up to it, and the live transcript of
+   *  the lead. Null when there is nothing to gain by hearing it again. */
+  readonly again: { readonly pcm: Int16Array; readonly before: string } | null;
   /** Undefined while under way, null when it failed. */
   translation: string | null | undefined;
 }
@@ -96,6 +115,12 @@ class Run {
   failures = 0;
   pauseTimer: ReturnType<typeof setTimeout> | null = null;
   reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly audio = new RecentAudio(MAX_CLIP_MS);
+  /** Lines as first heard, for as long as their audio is kept. */
+  readonly live: { readonly text: string; readonly endedAt: number }[] = [];
+  /** When the first words of the line being heard arrived. */
+  lineSince = 0;
+  lineId: number | null = null;
   readonly waiting: Job[] = [];
   /** Every line not yet said and saved, in the order it was heard. */
   readonly unsettled: Job[] = [];
@@ -207,6 +232,7 @@ export class FollowSession {
     if (run.over) return;
     const pcm = decodePcm16(chunk);
     const levelled = run.agc.process(pcm);
+    run.audio.add(levelled);
     run.transcriber?.feedAudio(levelled === pcm ? chunk : encodePcm16(levelled));
   }
 
@@ -295,6 +321,10 @@ export class FollowSession {
 
   private show(run: Run, heard: readonly HeardLine[]): void {
     for (const line of heard) {
+      if (run.lineId !== line.id) {
+        run.lineId = line.id;
+        run.lineSince = Date.now();
+      }
       const text = line.complete ? this.repaired(run, line.text) : line.text;
       const shown: FollowLine = {
         id: line.id,
@@ -324,8 +354,10 @@ export class FollowSession {
       voice: line.voice,
       text: line.sourceText,
       language: own ? ownerLanguage : heardAs,
+      again: own ? null : this.clip(run),
       translation: own ? line.sourceText : undefined,
     };
+    run.live.push({ text: line.sourceText, endedAt: job.at });
     run.unsettled.push(job);
     if (own) {
       this.settle(run);
@@ -335,6 +367,42 @@ export class FollowSession {
     this.translateNext(run);
   }
 
+  private clip(run: Run): Job['again'] {
+    const now = Date.now();
+    const ms = Math.min(MAX_CLIP_MS, now - run.lineSince + TRANSCRIPT_LAG_MS + LEAD_MS);
+    while (run.live.length > 0 && run.live[0].endedAt < now - ms) run.live.shift();
+    return { pcm: run.audio.last(ms), before: run.live.map((l) => l.text).join('') };
+  }
+
+  // ── Second hearing ──────────────────────────────────────────────────────
+
+  /**
+   * Hear the line again before translating it. The live model writes each word
+   * half a second after it is said; through a loudspeaker or across a room that
+   * turned "your hair is still wet" into "the fire is still wet". Failing is
+   * no loss: the line stays as it was first heard.
+   */
+  private async hearAgain(run: Run, job: Job): Promise<void> {
+    if (job.again === null || job.again.pcm.length === 0) return;
+    const { config } = run;
+    try {
+      const second = await this.deps.transcribeClip({
+        apiKey: config.apiKey,
+        pcm: job.again.pcm,
+        language: config.roomLanguages.length === 1 ? base(job.language) : undefined,
+        timeoutMs: SECOND_HEARING_TIMEOUT_MS,
+      });
+      const found = matchTranscript(job.again.before, job.text, second);
+      if (found === null) return;
+      job.text = this.repaired(run, found);
+      const { store } = this.deps;
+      const line = store.getState().lines.find((l) => l.id === job.id);
+      if (line !== undefined) store.getState().put({ ...line, sourceText: job.text });
+    } catch (cause) {
+      log.warn(`[follow] second hearing failed: ${errorMessage(cause)}`);
+    }
+  }
+
   // ── Translations ────────────────────────────────────────────────────────
 
   private translateNext(run: Run): void {
@@ -342,38 +410,37 @@ export class FollowSession {
       const job = run.waiting.shift();
       if (job === undefined) return;
       run.translating += 1;
-      void this.translate(run, job).then((translation) => {
-        run.translating -= 1;
-        job.translation = translation;
-        if (translation !== null) {
-          run.recent.push({ source: job.text, translation });
-          run.recent.splice(0, run.recent.length - HISTORY_AS_CONTEXT);
-        }
-        this.settle(run);
-        this.translateNext(run);
-      });
+      void this.hearAgain(run, job)
+        .then(() => this.translate(run, job))
+        .then((translation) => {
+          run.translating -= 1;
+          job.translation = translation;
+          if (translation !== null) {
+            run.recent.push({ source: job.text, translation });
+            run.recent.splice(0, run.recent.length - HISTORY_AS_CONTEXT);
+          }
+          this.settle(run);
+          this.translateNext(run);
+        });
     }
   }
 
-  /** The translation, or null. One more try for what a second one can fix. */
+  /** The translation, or null once trying again has not helped. */
   private async translate(run: Run, job: Job): Promise<string | null> {
-    try {
-      return await this.request(run, job);
-    } catch (first) {
-      const key = classifyError(errorMessage(first));
-      log.warn(`[follow] translation failed: ${errorMessage(first)}`);
-      if (key !== null && FATAL.includes(key)) {
-        if (this.run === run) this.stop(key);
-        return null;
+    for (const wait of [...RETRY_TRANSLATION_MS, null]) {
+      try {
+        return await this.request(run, job);
+      } catch (cause) {
+        const key = classifyError(errorMessage(cause));
+        log.warn(`[follow] translation failed: ${errorMessage(cause)}`);
+        if (key !== null && FATAL.includes(key)) {
+          if (this.run === run) this.stop(key);
+          return null;
+        }
       }
+      if (wait !== null) await new Promise<void>((resolve) => setTimeout(resolve, wait));
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, RETRY_TRANSLATION_MS));
-    try {
-      return await this.request(run, job);
-    } catch (second) {
-      log.warn(`[follow] translation failed again: ${errorMessage(second)}`);
-      return null;
-    }
+    return null;
   }
 
   private request(run: Run, job: Job): Promise<string> {
@@ -389,6 +456,7 @@ export class FollowSession {
           context: {
             names: config.people,
             history: [...run.recent],
+            overheard: true,
             alsoSpoken: config.roomLanguages.filter((lang) => lang !== job.language),
           },
           onSentence: () => {},

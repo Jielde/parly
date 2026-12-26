@@ -2,6 +2,8 @@ import type { SavedTurn } from '../../../app/savedConversation';
 import { useFollowStore } from '../../../store/followStore';
 import type { TranslatorLike } from '../../pipeline/contracts';
 import type { StreamingCallbacks, StreamingStartOptions } from '../../stt/VoxtralRealtimeClient';
+import type { ClipRequest } from '../../stt/transcribeClip';
+import { RecentAudio } from '../RecentAudio';
 import { FollowSession, PAUSE_MS, type FollowConfig } from '../FollowSession';
 
 const config: FollowConfig = {
@@ -30,6 +32,9 @@ function setup({ permission = true } = {}) {
   const said: string[] = [];
   const kept: SavedTurn[] = [];
   const calls: string[] = [];
+  const clips: ClipRequest[] = [];
+  /** Null: the second hearing fails, and the live transcript stands. */
+  const second: { text: string | null } = { text: null };
   let mic = (_: string): void => {};
   const session = new FollowSession({
     capture: {
@@ -47,13 +52,18 @@ function setup({ permission = true } = {}) {
         cancel: () => {},
       };
     },
+    transcribeClip: async (clip) => {
+      clips.push(clip);
+      if (second.text === null) throw new Error('timeout');
+      return second.text;
+    },
     translator: { translateStream: async (r) => { requests.push(r); await new Promise(() => {}); } },
     voice: { open: () => {}, close: () => {}, silence: () => {}, say: (t) => { said.push(t); } },
     store: useFollowStore,
     releaseMicrophone: async () => { calls.push('released'); },
     history: { startNew: () => calls.push('new conversation'), keep: (t) => kept.push(t) },
   });
-  return { session, sockets, requests, said, kept, calls, speak: (chunk: string) => mic(chunk) };
+  return { session, sockets, requests, said, kept, calls, clips, second, speak: (chunk: string) => mic(chunk) };
 }
 
 const settle = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
@@ -86,6 +96,7 @@ it('keeps listening while a translation is read, and numbers the voices', async 
   const s = await listening();
   s.sockets[0].on.onPiece?.('何時に出発しますか。', 'speaker_4');
   s.sockets[0].on.onPiece?.('八時がいいです。', 'speaker_2');
+  await settle();
   s.requests[0].onDone('À quelle heure partons-nous ?');
   await settle();
   expect(s.said).toEqual(['À quelle heure partons-nous ?']);
@@ -98,6 +109,7 @@ it('keeps listening while a translation is read, and numbers the voices', async 
 it('says and keeps sentences in the order they were spoken', async () => {
   const s = await listening();
   s.sockets[0].on.onPiece?.('電車がまだ空いています。はい。', 'a');
+  await settle();
   s.requests[1].onDone('Oui.');
   await settle();
   expect(s.said).toEqual([]);
@@ -118,6 +130,7 @@ it('ends a sentence nobody punctuated at the pause', async () => {
   jest.advanceTimersByTime(PAUSE_MS - 1);
   expect(s.requests).toHaveLength(0);
   jest.advanceTimersByTime(1);
+  await settle();
   expect(s.requests[0].sourceText).toBe('そうですね');
   s.session.stop();
 });
@@ -160,15 +173,20 @@ it('stops and says why when only the owner can fix it', async () => {
   expect(s.calls).toContain('mic off');
 });
 
-it('tries a translation twice, then shows the original and goes on', async () => {
+it('tries a translation again, twice, then shows the original and goes on', async () => {
   const s = await listening();
   s.sockets[0].on.onPiece?.('はい。いいえ。', 'a');
+  await settle();
   s.requests[0].onError(new Error('HTTP 500'));
   s.requests[1].onDone('Non.');
   await settle();
   jest.advanceTimersByTime(1_000);
   await settle();
-  s.requests[2].onError(new Error('HTTP 500'));
+  s.requests[2].onError(new Error('HTTP 429'));
+  await settle();
+  jest.advanceTimersByTime(4_000);
+  await settle();
+  s.requests[3].onError(new Error('HTTP 429'));
   await settle();
   expect(lines().map((l) => l.stage)).toEqual(['error', 'done']);
   expect(s.said).toEqual(['Non.']);
@@ -180,6 +198,7 @@ it('keeps what was said just before the stop, silently, then closes the conversa
   s.sockets[0].on.onPiece?.('また明日', 'a');
   s.session.stop();
   expect(status()).toBe('off');
+  await settle();
   s.requests[0].onDone('À demain.');
   await settle();
   expect(s.kept.map((t) => t.translatedText)).toEqual(['À demain.']);
@@ -211,4 +230,44 @@ it('closes the microphone in the background, even while still connecting', async
   s.session.background();
   expect(status()).toBe('off');
   expect(s.calls).toContain('mic off');
+});
+
+describe('the second hearing', () => {
+  it('corrects a line before it is translated, shown and kept', async () => {
+    const s = await listening();
+    s.second.text = '髪まだ濡れとるね。';
+    s.speak('AAAAAAAA');
+    s.sockets[0].on.onPiece?.('今だ濡れとるね。', 'a');
+    expect(lines()[0].sourceText).toBe('今だ濡れとるね。');
+    await settle();
+    expect(s.clips[0].pcm.length).toBeGreaterThan(0);
+    // Two languages in the room: the model is left to tell which.
+    expect(s.clips[0].language).toBeUndefined();
+    expect(s.requests[0].sourceText).toBe('髪まだ濡れとるね。');
+    expect(s.requests[0].context?.overheard).toBe(true);
+    s.requests[0].onDone('Tu as encore les cheveux mouillés.');
+    await settle();
+    expect(lines()[0]).toMatchObject({ sourceText: '髪まだ濡れとるね。', stage: 'done' });
+    expect(s.kept[0].sourceText).toBe('髪まだ濡れとるね。');
+    s.session.stop();
+  });
+
+  it('is ignored when it fails or heard something else', async () => {
+    const s = await listening();
+    s.speak('AAAAAAAA');
+    s.sockets[0].on.onPiece?.('昼ご飯は？', 'a');
+    await settle();
+    s.second.text = 'そうしましょう。';
+    s.sockets[0].on.onPiece?.('どこで食べますか。', 'a');
+    await settle();
+    expect(s.requests.map((q) => q.sourceText)).toEqual(['昼ご飯は？', 'どこで食べますか。']);
+    s.session.stop();
+  });
+});
+
+it('keeps only the last seconds of audio', () => {
+  const audio = new RecentAudio(1_000);
+  for (let i = 0; i < 30; i += 1) audio.add(new Int16Array(1_600).fill(i));
+  expect(audio.last(5_000)).toHaveLength(16_000);
+  expect([...audio.last(100)].every((v) => v === 29)).toBe(true);
 });

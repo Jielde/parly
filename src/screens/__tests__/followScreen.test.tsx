@@ -35,6 +35,7 @@ it('listens, shows each voice with its translation, and stops on leaving', async
       feedAudio: () => {},
       cancel: () => {},
     }),
+    transcribeClip: async () => '何時に出発しますか。',
     translator: { translateStream: async (r) => r.onDone('À quelle heure partons-nous ?') },
     voice: { open: () => {}, close: () => {}, silence: () => {}, say: () => {} },
     store: useFollowStore,

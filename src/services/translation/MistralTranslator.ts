@@ -188,6 +188,9 @@ export interface TranslationContext {
   readonly history?: readonly { readonly source: string; readonly translation: string }[];
   /** Other languages this speaker may mix into the sentence. */
   readonly alsoSpoken?: readonly string[];
+  /** The reader is listening to other people talk among themselves, and the
+   *  history is what those people said to each other. */
+  readonly overheard?: boolean;
 }
 
 /** Names beyond this many are dropped from the prompt: the list is the people
@@ -196,6 +199,8 @@ const MAX_PROMPT_NAMES = 24;
 /** Turns of history sent as context. Two exchanges are enough to resolve a
  *  pronoun or a topic; more is prefill nobody is waiting for. */
 const MAX_HISTORY_TURNS = 3;
+/** Among several people a sentence leans on more of what came before it. */
+const MAX_HISTORY_OVERHEARD = 8;
 /** Each history line is trimmed to this — context, not a transcript archive. */
 const MAX_HISTORY_CHARS = 160;
 
@@ -321,6 +326,22 @@ function buildSystemPrompt(
     `word-for-word transposition.`,
   ];
 
+  if (context?.overheard) {
+    parts.push(
+      `Here the device is subtitling people who talk among themselves, often in`,
+      `everyday speech or dialect; the reader is not one of them. A transcript`,
+      `can hold the words of two of them in a row. When a sentence leaves out`,
+      `who it is about, work it out from what was said just before. A warning`,
+      `or teasing (catching cold, wet hair, a red face, clothes worn wrong,`,
+      `being childish) is normally aimed at the person spoken to: say "you",`,
+      `not "I". Approval ("nice", "sounds good") is normally about the plan or`,
+      `idea just mentioned, never a compliment on a person's looks. A short`,
+      `complaint ("noisy!", "shut up") answers whoever just spoke. Do not give`,
+      `away a guess about anyone's gender: reword instead, and never write`,
+      `double forms with a dot or a slash.`,
+    );
+  }
+
   parts.push(...(LANGUAGE_ADDENDA.get(baseLanguage(tgtCode))?.asTarget ?? []));
   parts.push(...(LANGUAGE_ADDENDA.get(baseLanguage(srcCode))?.asSource ?? []));
 
@@ -335,7 +356,9 @@ function buildSystemPrompt(
     );
   }
 
-  const history = context?.history?.slice(-MAX_HISTORY_TURNS) ?? [];
+  const history = context?.history?.slice(
+    context.overheard ? -MAX_HISTORY_OVERHEARD : -MAX_HISTORY_TURNS,
+  ) ?? [];
   if (history.length > 0) {
     // Given to the model as context and fenced as hard as the transcript
     // itself: it is previous speech, so it carries exactly the same injection
