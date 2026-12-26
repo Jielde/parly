@@ -6,7 +6,6 @@ import { useSettingsStore } from '../../store/settingsStore';
 import { audioCaptureService } from '../audio/AudioCaptureService';
 import { getOrchestrator } from '../pipeline/orchestrator';
 import { VoxtralRealtimeClient } from '../stt/VoxtralRealtimeClient';
-import { transcribeClip } from '../stt/transcribeClip';
 import { mistralTranslator } from '../translation/MistralTranslator';
 import { routedSpeechNative } from '../tts/routedSpeechNative';
 import { EarphoneVoice } from './EarphoneVoice';
@@ -18,7 +17,6 @@ export function getFollowSession(): FollowSession {
   instance ??= new FollowSession({
     capture: audioCaptureService,
     createTranscriber: () => new VoxtralRealtimeClient(),
-    transcribeClip,
     translator: mistralTranslator,
     voice: new EarphoneVoice(routedSpeechNative, (voiceState) =>
       useFollowStore.setState({ voiceState }),

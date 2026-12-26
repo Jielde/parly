@@ -71,7 +71,6 @@ export interface TranslatorLike {
       names?: readonly string[];
       history?: readonly { source: string; translation: string }[];
       alsoSpoken?: readonly string[];
-      overheard?: boolean;
     };
     onFirstToken?: () => void;
     /** Response headers arrived — the request is answered, the model is
