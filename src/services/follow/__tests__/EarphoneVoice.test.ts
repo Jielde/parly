@@ -28,8 +28,13 @@ function fakeNative(outputs: AudioOutputs = IN) {
     spoken,
     state,
     plug: (o: AudioOutputs) => onOutputs(o),
-    finish: (misrouted = false) =>
-      onEvent({ type: 'finish', utteranceId: spoken.at(-1)?.utteranceId ?? '', misrouted }),
+    /** The end of the sentence with this text. */
+    finish: (text: string, misrouted = false) =>
+      onEvent({
+        type: 'finish',
+        utteranceId: spoken.filter((s) => s.text === text).at(-1)?.utteranceId ?? '',
+        misrouted,
+      }),
   };
 }
 
@@ -47,31 +52,51 @@ async function opened(phone: ReturnType<typeof fakeNative>) {
 beforeEach(() => jest.useFakeTimers());
 afterEach(() => jest.useRealTimers());
 
-it('says one sentence after the other, in the earphone', async () => {
+it('hands the phone one sentence ahead, in order, in the earphone', async () => {
   const phone = fakeNative();
   const { voice, states } = await opened(phone);
   expect(states.at(-1)).toBe('ready');
-  voice.say('un');
-  voice.say('deux');
-  expect(phone.spoken.map((s) => s.text)).toEqual(['un']);
-  phone.finish();
-  expect(phone.spoken.map((s) => [s.text, s.output])).toEqual([['un', 'earphone'], ['deux', 'earphone']]);
+  for (const text of ['un', 'deux', 'trois']) voice.say(text);
+  expect(phone.spoken.map((s) => s.text)).toEqual(['un', 'deux']);
+  phone.finish('un');
+  expect(phone.spoken.map((s) => [s.text, s.output])).toEqual([
+    ['un', 'earphone'],
+    ['deux', 'earphone'],
+    ['trois', 'earphone'],
+  ]);
   voice.close();
 });
 
-it('speeds up when late, and past that skips the oldest', async () => {
+it('speeds up as soon as it is late, and slows down once it is not', async () => {
+  const phone = fakeNative();
+  const { voice } = await opened(phone);
+  const speed = (i: number) => phone.spoken[i].rate / phone.spoken[0].rate;
+  const [first, second, third] = [sentence(3, 'a'), sentence(3, 'b'), sentence(3, 'c')];
+  voice.say(first);
+  jest.advanceTimersByTime(2_000);
+  voice.say(second); // 1 s of the first is left
+  expect(speed(1)).toBeCloseTo(1.25);
+  voice.say(third);
+  phone.finish(first); // 2.4 s of the second are left
+  expect(speed(2)).toBeCloseTo(1.45);
+  phone.finish(second);
+  phone.finish(third);
+  voice.say('un');
+  expect(speed(3)).toBeCloseTo(1);
+  voice.close();
+});
+
+it('skips the oldest when too much is waiting', async () => {
   const phone = fakeNative();
   const { voice } = await opened(phone);
   voice.say('un');
+  voice.say('deux');
   for (const mark of ['a', 'b', 'c', 'd']) voice.say(sentence(6, mark));
-  phone.finish();
+  phone.finish('un');
   // 24 s were waiting: a and b had to go for the rest to fit.
   expect(MAX_BEHIND_S).toBeLessThan(18);
-  expect(phone.spoken[1].text[0]).toBe('c');
-  expect(phone.spoken[1].rate / phone.spoken[0].rate).toBeCloseTo(1.45);
-  phone.finish();
-  expect(phone.spoken[2].text[0]).toBe('d');
-  expect(phone.spoken[2].rate / phone.spoken[0].rate).toBeCloseTo(1.25);
+  phone.finish('deux');
+  expect(phone.spoken.map((s) => s.text[0])).toEqual(['u', 'd', 'c', 'd']);
   voice.close();
 });
 
@@ -84,11 +109,12 @@ it('never speaks without an earphone, and falls silent when it goes', async () =
   phone.plug(IN);
   voice.say('deux');
   voice.say('trois');
-  expect(phone.spoken).toHaveLength(1);
+  voice.say('quatre');
+  expect(phone.spoken).toHaveLength(2);
   phone.plug(OUT);
   expect(phone.state.stops).toBe(1);
-  phone.finish();
-  expect(phone.spoken).toHaveLength(1);
+  phone.finish('deux');
+  expect(phone.spoken).toHaveLength(2);
   voice.close();
 });
 
@@ -97,9 +123,12 @@ it('gives up on a phone that plays it elsewhere, until another earphone comes', 
   const { voice, states } = await opened(phone);
   voice.say('un');
   voice.say('deux');
-  phone.finish(true);
+  voice.say('trois');
+  phone.finish('un', true);
   expect(states.at(-1)).toBe('unavailable');
-  expect(phone.spoken).toHaveLength(1);
+  // The one already handed over is silenced, the others never leave.
+  expect(phone.state.stops).toBe(1);
+  expect(phone.spoken).toHaveLength(2);
   phone.plug(OUT);
   phone.plug(IN);
   expect(states.at(-1)).toBe('ready');
@@ -122,7 +151,9 @@ it('goes on after a sentence whose end is never reported', async () => {
   voice.say('un');
   voice.say('deux');
   jest.advanceTimersByTime(9_000);
-  expect(phone.spoken.map((s) => s.text)).toEqual(['un', 'deux']);
+  // The phone drops both when it is stopped, so the second goes again.
+  expect(phone.state.stops).toBe(1);
+  expect(phone.spoken.map((s) => s.text)).toEqual(['un', 'deux', 'deux']);
   voice.close();
 });
 

@@ -14,12 +14,18 @@ import { SPEECH_RATE, pickVoice, toTtsLocale, type InstalledVoice } from '../tts
 import { engineSpeechRate } from '../tts/RoutedTTSService';
 import type { AudioOutputs, RoutedSpeechEvent, RoutedSpeechNative } from '../tts/routedSpeechNative';
 
-/** Seconds of speech waiting, this sentence included, above which it is read
- *  faster. Faster than the last step stops being understood. */
+/** How late the voice is, in seconds, above which a sentence is read faster.
+ *  Low on purpose: once people talk without a break the delay is nearly all
+ *  queue, and a queue left to build up does not go away by itself. Faster than
+ *  the last step stops being understood. */
 export const SPEED_UP_STEPS = [
-  { above: 10, factor: 1.45 },
-  { above: 5, factor: 1.25 },
+  { above: 1.5, factor: 1.45 },
+  { above: 0.5, factor: 1.25 },
 ] as const;
+/** Sentences handed to the phone at once: the one being said, and the next, so
+ *  that its synthesis is done by the time it is due. No more, because the
+ *  speed of a sentence is settled when it is handed over. */
+const HANDED_OVER = 2;
 /** More than this waiting and the oldest sentences are skipped. */
 export const MAX_BEHIND_S = 16;
 
@@ -47,11 +53,24 @@ export function secondsToSay(text: string): number {
 interface Waiting {
   readonly text: string;
   readonly seconds: number;
+  readonly since: number;
+}
+
+/** A sentence the phone has. */
+interface Handed {
+  readonly id: string;
+  readonly sentence: Waiting;
+  /** How long it should take at the speed it was given. */
+  readonly seconds: number;
 }
 
 export class EarphoneVoice {
   private queue: Waiting[] = [];
-  private speaking: { readonly id: string; readonly timer: ReturnType<typeof setTimeout> } | null = null;
+  /** What the phone is saying, then what it says next. */
+  private handed: Handed[] = [];
+  /** When the first of `handed` had its turn. */
+  private turnSince = 0;
+  private patience: ReturnType<typeof setTimeout> | null = null;
   private outputs: AudioOutputs | null = null;
   private voices: readonly InstalledVoice[] = [];
   private trouble: 'no-voice' | 'unavailable' | null = null;
@@ -109,7 +128,7 @@ export class EarphoneVoice {
 
   say(text: string): void {
     if (text.trim() === '' || this.state !== 'ready') return;
-    this.queue.push({ text, seconds: secondsToSay(text) });
+    this.queue.push({ text, seconds: secondsToSay(text), since: Date.now() });
     while (this.queue.length > 1 && this.behind() > MAX_BEHIND_S) {
       this.queue.shift();
       this.skipped += 1;
@@ -120,9 +139,9 @@ export class EarphoneVoice {
   /** Stop now, and forget what was waiting. */
   silence(): void {
     this.queue = [];
-    if (this.speaking === null) return;
-    clearTimeout(this.speaking.timer);
-    this.speaking = null;
+    if (this.handed.length === 0) return;
+    this.handed = [];
+    this.watch();
     this.native?.stop();
   }
 
@@ -131,20 +150,31 @@ export class EarphoneVoice {
   }
 
   private next(): void {
+    while (this.handed.length < HANDED_OVER && this.state === 'ready') {
+      const waiting = this.queue.shift();
+      if (waiting === undefined) return;
+      this.hand(waiting);
+    }
+  }
+
+  /** How late a sentence handed over now will be: what it has waited, what is
+   *  still to be said before it, and what is already waiting after it. */
+  private lateness(waiting: Waiting): number {
+    const [current] = this.handed;
+    const said = (Date.now() - this.turnSince) / 1_000;
+    const before = current === undefined ? 0 : Math.max(0, current.seconds - said);
+    return (Date.now() - waiting.since) / 1_000 + before + this.behind();
+  }
+
+  private hand(waiting: Waiting): void {
     const { native } = this;
-    if (native === null || this.speaking !== null || this.state !== 'ready') return;
-    const behind = this.behind();
-    const waiting = this.queue.shift();
-    if (waiting === undefined) return;
-    const factor = SPEED_UP_STEPS.find((step) => behind > step.above)?.factor ?? 1;
+    if (native === null) return;
+    const late = this.lateness(waiting);
+    const factor = SPEED_UP_STEPS.find((step) => late > step.above)?.factor ?? 1;
     this.sequence += 1;
     const id = `follow-${this.sequence}`;
-    const timer = setTimeout(() => {
-      log.warn('[follow] a sentence never ended; going on');
-      native.stop();
-      this.ended(id);
-    }, patienceMs(waiting.seconds));
-    this.speaking = { id, timer };
+    this.handed.push({ id, sentence: waiting, seconds: waiting.seconds / factor });
+    if (this.handed.length === 1) this.watch();
     void native
       .speak({
         utteranceId: id,
@@ -155,33 +185,55 @@ export class EarphoneVoice {
         output: 'earphone',
       })
       .then((acceptance) => {
-        if (acceptance === 'accepted' || this.speaking?.id !== id) return;
+        if (acceptance === 'accepted' || !this.has(id)) return;
         log.warn(`[follow] sentence not taken (${acceptance})`);
         if (acceptance === 'no-voice') this.give('no-voice');
-        this.ended(id);
+        else this.ended(id);
       });
   }
 
+  private has(id: string): boolean {
+    return this.handed.some((h) => h.id === id);
+  }
+
+  /** The first of `handed` has its turn: be patient with it, not for ever. */
+  private watch(): void {
+    if (this.patience !== null) clearTimeout(this.patience);
+    this.patience = null;
+    this.turnSince = Date.now();
+    const [current] = this.handed;
+    if (current === undefined) return;
+    this.patience = setTimeout(() => {
+      log.warn('[follow] a sentence never ended; going on');
+      // stop() drops the one behind it too: that one is handed over again.
+      this.queue.unshift(...this.handed.slice(1).map((h) => h.sentence));
+      this.handed = [];
+      this.native?.stop();
+      this.next();
+    }, patienceMs(current.seconds));
+  }
+
   private onUtterance(event: RoutedSpeechEvent): void {
-    if (this.speaking?.id !== event.utteranceId || event.type === 'start') return;
+    if (!this.has(event.utteranceId) || event.type === 'start') return;
     if (event.type === 'error') log.warn(`[follow] playback failed: ${event.message}`);
     if (event.type === 'finish' && event.misrouted) {
       log.warn('[follow] the phone played a sentence outside the earphone; voice off');
       this.give('unavailable');
+      return;
     }
     this.ended(event.utteranceId);
   }
 
   private ended(id: string): void {
-    if (this.speaking?.id !== id) return;
-    clearTimeout(this.speaking.timer);
-    this.speaking = null;
+    const wasCurrent = this.handed.at(0)?.id === id;
+    this.handed = this.handed.filter((h) => h.id !== id);
+    if (wasCurrent) this.watch();
     this.next();
   }
 
   private give(trouble: 'no-voice' | 'unavailable'): void {
     this.trouble = trouble;
-    this.queue = [];
+    this.silence();
     this.onState(this.state);
   }
 
